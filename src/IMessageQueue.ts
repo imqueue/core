@@ -365,6 +365,27 @@ export interface IMQOptions extends Partial<IMessageQueueConnection> {
     watcherCheckDelay?: number;
 
     /**
+     * Whether this queue takes part in keeping the prefix's watcher.
+     *
+     * @defaultValue true
+     *
+     * @remarks
+     * One watcher connection per prefix moves delayed messages when they fall
+     * due and runs the safe-delivery sweep, and every queue on the prefix
+     * looks after it: on start it asks the broker who is connected
+     * (`CLIENT LIST`) and becomes the watcher if nobody is, and
+     * {@link IMQOptions.watcherCheckDelay} repeats that. `CLIENT LIST` answers
+     * with every connection of the broker, so when a new broker joins a large
+     * fleet, every queue of every process asks it at once and the queued
+     * answers alone can pass the broker's `maxmemory`, which then refuses
+     * writes. A queue whose processes send no delayed message and use no safe
+     * delivery has no use for the watcher; set `false` and it never asks, never
+     * hosts the watcher and runs no watcher check. Delayed messages and safe
+     * delivery on the prefix still need some queue with it on.
+     */
+    watcher?: boolean;
+
+    /**
      * Enable message compression for serialization. Increases a worker CPU load
      * but decreases network traffic between workers and the queue host. Defaults
      * to `false`.

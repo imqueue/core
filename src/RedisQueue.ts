@@ -232,6 +232,14 @@ export class RedisQueue
     private static watchers: { [key: string]: IRedisClient } = {};
 
     /**
+     * The `CLIENT LIST` read in flight on each shared writer connection: the
+     * queues of a process sharing a writer that ask at the same moment, as all
+     * of them do when a broker joins, share one answer rather than each having
+     * the broker queue its whole client list for them
+     */
+    private static clientLists: { [key: string]: Promise<string> } = {};
+
+    /**
      * Number of started queue instances per shared writer connection key
      */
     private static writerRefs: { [key: string]: number } = {};
@@ -915,8 +923,11 @@ export class RedisQueue
             this.writerAcquired = true;
         }
 
-        await this.initWatcher();
-        this.startWatcherCheck();
+        if (this.options.watcher !== false) {
+            await this.initWatcher();
+            this.startWatcherCheck();
+        }
+
         this.initialized = true;
 
         return this;
@@ -974,7 +985,11 @@ export class RedisQueue
      * keyspace notifications are unavailable.
      */
     private startWatcherCheck(): void {
-        if (this.watcherCheckInterval || !this.options.watcherCheckDelay) {
+        if (
+            this.watcherCheckInterval ||
+            !this.options.watcherCheckDelay ||
+            this.options.watcher === false
+        ) {
             return;
         }
 
@@ -2025,6 +2040,34 @@ export class RedisQueue
     }
 
     /**
+     * The broker's `CLIENT LIST`, read once for every queue of this process
+     * asking through the same writer at the same moment.
+     *
+     * @returns the raw `CLIENT LIST` output
+     */
+    private clientList(): Promise<string> {
+        const key = this.poolKey;
+        const asking = RedisQueue.clientLists[key];
+
+        if (asking) {
+            return asking;
+        }
+
+        const answer = (async () =>
+            (await this.writer.client('LIST')) as string)();
+        const forget = (): void => {
+            if (RedisQueue.clientLists[key] === answer) {
+                delete RedisQueue.clientLists[key];
+            }
+        };
+
+        RedisQueue.clientLists[key] = answer;
+        answer.then(forget, forget);
+
+        return answer;
+    }
+
+    /**
      * Returns the number of established watcher connections on redis
      */
     private async watcherCount(): Promise<number> {
@@ -2035,7 +2078,7 @@ export class RedisQueue
         const rx = new RegExp(
             `\\bname=${escapeRegExp(this.options.prefix || '')}:\\S+?:watcher:`,
         );
-        const list = (await this.writer.client('LIST')) as string;
+        const list = await this.clientList();
 
         if (!list || !list.split) {
             return 0;
@@ -2500,7 +2543,7 @@ export class RedisQueue
      */
     private async readClients(): Promise<string | undefined> {
         try {
-            return ((await this.writer.client('LIST')) as string).toString();
+            return (await this.clientList()).toString();
         } catch (err) {
             this.logLine(
                 'warn',
@@ -2576,9 +2619,7 @@ export class RedisQueue
 
             this.verbose(`Cleaning up keys matching ${filter}`);
 
-            const list =
-                clients ??
-                ((await this.writer.client('LIST')) as string).toString();
+            const list = clients ?? (await this.clientList()).toString();
             const connectedKeys = (list.match(RX_CLIENT_NAME) || [])
                 .filter(
                     (name: string) =>
@@ -2995,6 +3036,10 @@ export class RedisQueue
      * prefix.
      */
     private async initWatcher(): Promise<void> {
+        if (this.options.watcher === false) {
+            return;
+        }
+
         try {
             if (await this.watcherCount()) {
                 return;

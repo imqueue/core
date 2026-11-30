@@ -169,8 +169,9 @@ export const IMQ_SHUTDOWN_TIMEOUT = envInt('IMQ_SHUTDOWN_TIMEOUT', 1000);
  * @remarks
  * Defaults to 1000; override with the `IMQ_CONNECTION_QUIT_TIMEOUT` environment
  * variable, which is read once when the module is loaded. Applies to the writer,
- * watcher and subscription channels — the reader is disconnected immediately
- * without attempting `QUIT`.
+ * watcher and subscription channels. The reader is never sent `QUIT`: it is
+ * disconnected once {@link RedisQueue.stop} has released it from its blocking
+ * read, which this also bounds.
  */
 export const IMQ_CONNECTION_QUIT_TIMEOUT = envInt(
     'IMQ_CONNECTION_QUIT_TIMEOUT',
@@ -1197,8 +1198,8 @@ export class RedisQueue
     }
 
     /**
-     * Stops consuming messages by tearing down this instance's reader
-     * connection.
+     * Stops consuming messages: releases the reader from its blocking read,
+     * hands on what it already took, then tears down its connection.
      *
      * @returns this queue instance
      *
@@ -1211,13 +1212,21 @@ export class RedisQueue
      * stopped stays registered in a process-wide registry and is not
      * garbage-collected.
      *
-     * The reader socket is dropped immediately rather than closed with a graceful
-     * `QUIT`, so Redis stops treating it as a consumer at once and cannot hand it
-     * a message the torn-down read loop would drop.
+     * The reader is first drained, as {@link RedisQueue.drain} does: a message
+     * the broker already handed it is in its socket, and dropping the socket
+     * at once lost it, leaving its caller to wait out its whole timeout. Once
+     * the read loop has stopped, the socket is dropped rather than closed with
+     * a graceful `QUIT`. A broker that does not release the reader within
+     * `IMQ_CONNECTION_QUIT_TIMEOUT` is given up on and the socket dropped all
+     * the same, so the wait is bounded and never rejects.
      */
     @profile()
     public async stop(): Promise<RedisQueue> {
         this.verbose('Stopping queue...');
+
+        if (this.reader) {
+            await this.drain(IMQ_CONNECTION_QUIT_TIMEOUT);
+        }
 
         if (this.reader) {
             this.verbose('Destroying reader...');
@@ -1226,6 +1235,9 @@ export class RedisQueue
             delete this.reader;
         }
 
+        delete this.readerId;
+        delete this.reading;
+        this.draining = false;
         this.initialized = false;
 
         this.verbose('Queue stopped!');

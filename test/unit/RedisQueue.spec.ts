@@ -190,6 +190,88 @@ describe('RedisQueue', () => {
             assert.ok(!rq.reader);
             await rq.destroy();
         });
+
+        it('hands on a message the broker gave the reader as it stops', async () => {
+            const rq: any = new RedisQueue(`StopInFlight${Date.now()}`, {
+                logger,
+            });
+            const got: unknown[] = [];
+            let pending:
+                | {
+                      resolve: (value: unknown) => void;
+                      reject: (err: Error) => void;
+                  }
+                | undefined;
+            let closed = false;
+
+            rq.on('message', (message: unknown) => got.push(message));
+            await rq.start();
+
+            // the broker side of the race: the reply is already written to
+            // the reader's socket, and is parsed on a later turn of the event
+            // loop unless the socket is destroyed first
+            mock.method(
+                rq.reader,
+                'brpop',
+                () =>
+                    new Promise((resolve, reject) => {
+                        pending = { resolve, reject };
+                    }),
+            );
+            mock.method(rq.reader, 'disconnect', () => {
+                closed = true;
+                pending?.reject(new Error('Connection is closed.'));
+
+                return true;
+            });
+            // the reader's first, real blocking read ends within 100 ms and
+            // the loop then blocks on the one above
+            await new Promise(resolve => setTimeout(resolve, 150));
+            assert.ok(pending, 'the reader is not blocked on its read');
+
+            const handed = pending;
+
+            setImmediate(() => {
+                if (!closed) {
+                    handed.resolve([
+                        rq.key,
+                        rq.pack({
+                            id: 'in-flight',
+                            message: { reply: 'in the socket' },
+                            from: rq.name,
+                        }),
+                    ]);
+                }
+            });
+
+            await rq.stop();
+
+            assert.deepEqual(got, [{ reply: 'in the socket' }]);
+            assert.ok(!rq.reader);
+            await rq.destroy();
+        });
+
+        it('reads again when started after a stop', async () => {
+            const rq: any = new RedisQueue(`StopStart${Date.now()}`, {
+                logger,
+            });
+            const got: unknown[] = [];
+
+            rq.on('message', (message: unknown) => got.push(message));
+            await rq.start();
+            await new Promise(resolve => setTimeout(resolve, 20));
+            await rq.stop();
+
+            assert.equal(rq.draining, false);
+
+            await rq.start();
+            await new Promise(resolve => setTimeout(resolve, 20));
+            await rq.send(rq.name, { after: 'the restart' });
+            await new Promise(resolve => setTimeout(resolve, 250));
+
+            assert.deepEqual(got, [{ after: 'the restart' }]);
+            await rq.destroy();
+        });
     });
 
     describe('send()', () => {

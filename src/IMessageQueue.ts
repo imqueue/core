@@ -757,7 +757,8 @@ export interface IMessageQueue extends EventEmitter<EventMap> {
      * @returns this queue instance
      *
      * @remarks
-     * Only the reader is torn down. The writer connection, the watcher lock and
+     * A message the reader already took from the broker is handed to the
+     * `message` listeners before it stops. Only the reader is torn down. The writer connection, the watcher lock and
      * the watcher/maintenance timers all stay active, and
      * {@link IMessageQueue.send} and {@link IMessageQueue.publish} keep working —
      * call {@link IMessageQueue.destroy} to release those. Safe to call when not

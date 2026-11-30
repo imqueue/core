@@ -9,6 +9,23 @@ queue does has an entry.
 
 This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.10.2] - 2026-11-30
+
+### Fixed
+
+- **`stop()` no longer loses a message the broker already handed the
+  reader.** It dropped the reader's socket at once. A reader blocked in
+  `BRPOP` or `BLMOVE` whose message the broker had just popped and written
+  to the socket lost it with the socket: a request nobody answered, its
+  caller waiting out its whole timeout. Every graceful shutdown goes through
+  `stop()` — `@imqueue/rpc` stops the queue on `SIGTERM` — so each
+  scale-down or rollout could drop requests in flight. Now `stop()` drains
+  the reader first, as a broker removed from a cluster already was: the
+  reader is released by `CLIENT UNBLOCK` sent on the writer, what it already
+  took reaches the `message` listeners, and only then is the socket dropped.
+  The wait is bounded by `IMQ_CONNECTION_QUIT_TIMEOUT` (1 s by default) and
+  never rejects. A stopped queue reads again when started, as before.
+
 ## [3.10.1] - 2026-11-30
 
 ### Fixed

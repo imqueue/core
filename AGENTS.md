@@ -159,7 +159,9 @@ not add these specs to a runner that CI invokes.
   server that is removed is drained first:
   `RedisQueue.drain()` releases the blocked reader with `CLIENT UNBLOCK` from
   the writer, so a reply it already took reaches the listeners before teardown
-  removes them and drops the socket.
+  removes them and drops the socket. `RedisQueue.stop()` drains the same way before
+  it drops the reader, and clears the drain so a later `start()` reads again:
+  every graceful shutdown (`@imqueue/rpc` on `SIGTERM`) goes through it.
 
 ## Using this package correctly (for consumer-facing code an agent writes)
 

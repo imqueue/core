@@ -193,6 +193,24 @@ in which in-flight work is lost — it does not close it, and `SIGKILL` on the
 whole node, an OOM kill or a lost machine still take work with them — so handlers
 must be idempotent.
 
+# The watcher, and large fleets
+
+One connection per prefix, the watcher, moves delayed messages when they fall
+due and runs the safe-delivery sweep. Every queue looks after it: on start it
+asks the broker who is connected (`CLIENT LIST`) and becomes the watcher if
+nobody is, and `watcherCheckDelay` repeats the question. `CLIENT LIST`
+answers with every connection the broker has, so in a large fleet the answers
+are large, and when a broker joins, every queue of every process asks it at
+once. On one fleet of about 2,000 connections that was 960 MB of answers queued
+on a broker within 25 seconds of it starting, past its `maxmemory`, and the
+broker refused every write for a minute.
+
+Queues of one process that share a writer and ask at the same moment share one
+answer. A queue that sends no delayed message and uses no safe delivery has no
+use for the watcher at all: start it with `watcher: false` and it never asks,
+never hosts the watcher and runs no watcher check. Keep it on for at least one
+queue of the prefix wherever delayed messages or safe delivery are used.
+
 # Pub/sub across several brokers
 
 A clustered queue subscribes on every broker it knows, including brokers that

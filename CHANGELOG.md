@@ -9,6 +9,24 @@ queue does has an entry.
 
 This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.10.1] - 2026-11-30
+
+### Fixed
+
+- **A broker joining a large fleet is no longer flooded with client lists.**
+  Every queue asked the broker for its whole client list (`CLIENT LIST`) on
+  start, to see whether the prefix had a watcher, whatever its options. When
+  a broker joined a fleet of about 2,000 connections, every queue of every
+  process asked it at once: 960 MB of answers were queued on the new broker
+  within 25 seconds, past its `maxmemory`, and it refused every write for a
+  minute. Queues of one process sharing a writer that ask at the same moment
+  now share one answer (the watcher count, the safe-delivery sweep and the
+  cleanup pass alike), and the new `watcher: false` option lets a queue that
+  sends no delayed message and uses no safe delivery skip the watcher
+  entirely: it never asks, never hosts the watcher and runs no watcher check.
+  The option defaults to on, so nothing changes for a queue that does not set
+  it.
+
 ## [3.10.0] - 2026-11-28
 
 ### Changed

@@ -95,8 +95,36 @@ const TAKE_UNEXPIRING_LOCK =
     "if redis.call('pttl', KEYS[1]) == -1 then " +
     "redis.call('set', KEYS[1], ARGV[1], 'PX', ARGV[2]) return 1 end return 0";
 
-/** Matches the owner inside a `name=` entry of `CLIENT LIST` */
-const RX_CLIENT_OWNER = /(pid:\d+:host:\S+)$/;
+/** Matches the start of an owner token at `lastIndex` */
+const RX_OWNER_HEAD = /pid:\d+:host:\S/y;
+
+/**
+ * Finds the owner token (`pid:<n>:host:<name>`) that ends a `CLIENT LIST`
+ * name, trying each `pid:` from the left. Only starts inside the name's
+ * last run without whitespace can match, and each test reads a bounded
+ * head, so a long or hostile name costs linear time.
+ */
+function clientOwner(name: string): string | undefined {
+    let tail = name.length;
+
+    while (tail > 0 && !/\s/.test(name[tail - 1])) {
+        tail--;
+    }
+
+    for (
+        let at = name.indexOf('pid:', tail);
+        at >= 0;
+        at = name.indexOf('pid:', at + 1)
+    ) {
+        RX_OWNER_HEAD.lastIndex = at;
+
+        if (RX_OWNER_HEAD.test(name)) {
+            return name.slice(at);
+        }
+    }
+
+    return undefined;
+}
 
 /**
  * Upper bound (ms) on the reader's blocking pop. A lease deadline is stamped
@@ -2741,10 +2769,10 @@ export class RedisQueue
         const seen = new Set<string>();
 
         for (const name of clients.match(RX_CLIENT_NAME) || []) {
-            const owner = RX_CLIENT_OWNER.exec(name);
+            const owner = clientOwner(name);
 
             if (owner) {
-                seen.add(owner[1]);
+                seen.add(owner);
             }
         }
 

@@ -429,6 +429,18 @@ describe('RedisQueue watcherPresence', () => {
         assert.deepEqual(M.__queues__[live], ['live message']);
     });
 
+    it('reads owners from the client list in linear time', async () => {
+        const owner = await quietOwner();
+        const hostile = 'pid:9:host:'.repeat(50000);
+        const started = Date.now();
+        const owners = owner.connectedOwners(
+            `id=1 name=imq:A:reader:pid:7:host:box-1 x=1\nid=2 name=${hostile} \n`,
+        );
+
+        assert.ok(owners.has('pid:7:host:box-1'));
+        assert.ok(Date.now() - started < 500);
+    });
+
     it('judges an unmarked lease by the client list, read only then', async () => {
         const owner = await start('key');
         const later = Date.now() + 60000;

@@ -193,6 +193,33 @@ in which in-flight work is lost — it does not close it, and `SIGKILL` on the
 whole node, an OOM kill or a lost machine still take work with them — so handlers
 must be idempotent.
 
+# Reading several messages at once
+
+Without safe delivery a queue reads with `BRPOP`: one round trip per message.
+With `readBatchSize: n` (n above 1, Redis 7.0 or later) it reads with
+`BLMPOP … COUNT n` instead. It still blocks while the queue is empty and still
+takes one message when only one waits, but when several wait it takes up to n of
+them in one round trip and hands them to the `message` listeners in order.
+
+On a local Redis 7, reading a backlog of 20,000 small messages:
+
+| `readBatchSize` | Time | Reads | Reader's CPU |
+| --- | --- | --- | --- |
+| 1 (default) | 740 ms | 20,000 | 350 ms |
+| 8 | 108 ms | 2,500 | 72 ms |
+| 32 | 30 ms | 625 | 25 ms |
+
+What it costs: a crash loses every message whose handler had not finished, as
+without the option, but a batch starts up to n handlers at once, so up to n - 1
+more can be in flight. A clean stop loses nothing: a batch already taken is
+handed out whole. Keep n small (4–8) on a queue several processes share, so one
+does not take a burst the others could share; a queue only one process reads,
+such as a client's reply queue, can take more. Where a message must survive a
+crash, use safe delivery, which ignores this option.
+
+A broker older than 7.0 refuses `BLMPOP` before taking anything. The queue
+then logs one warning and reads one message at a time from that broker.
+
 # The watcher, and large fleets
 
 One connection per prefix, the watcher, moves delayed messages when they fall

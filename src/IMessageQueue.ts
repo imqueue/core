@@ -485,6 +485,37 @@ export interface IMQOptions extends Partial<IMessageQueueConnection> {
     safeDeliveryTtl?: number;
 
     /**
+     * The most messages the reader takes from the broker in one blocking
+     * read, when {@link IMQOptions.safeDelivery} is off.
+     *
+     * @defaultValue 1
+     *
+     * @remarks
+     * At 1 the reader issues `BRPOP` and takes one message per round trip,
+     * as it always has. Above 1 it issues `BLMPOP … COUNT n` (Redis 7.0 or
+     * later), which still blocks while the queue is empty and returns one
+     * message when only one waits, but hands over up to `n` waiting
+     * messages at once, oldest first, when several wait. The command count
+     * per message never rises; under load it falls.
+     *
+     * Every message of a batch is handed to the `message` listeners at once,
+     * in order. On a stop, a batch already taken is handed out whole before
+     * the reader stops, so a clean stop loses nothing. A crash, as without
+     * this option, loses every message whose handler had not finished — and
+     * a batch starts up to `n` handlers in one go, so up to `n - 1` more
+     * can be in flight. Keep `n` small (4–8) on a queue several processes
+     * read, so one does not take a burst the others could share; a queue only
+     * one process reads (a client's reply queue) can take more. Use
+     * {@link IMQOptions.safeDelivery} where a message must survive a crash.
+     *
+     * Ignored under {@link IMQOptions.safeDelivery}, which takes one message
+     * per lease. A broker older than Redis 7.0 refuses `BLMPOP` before
+     * taking anything; the reader then says so once and reads with `BRPOP`.
+     * A value that is not a whole number of at least 1 is read as 1.
+     */
+    readBatchSize?: number;
+
+    /**
      * Redis servers to spread this queue across. Supplying this — or
      * {@link IMQOptions.clusterManagers} — makes {@link IMQ.create} return a
      * {@link ClusteredRedisQueue}.

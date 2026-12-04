@@ -160,6 +160,23 @@ export interface UDPClusterManagerOptions {
      * @defaultValue console
      */
     logger: ILogger;
+
+    /**
+     * Node.js command-line options for the worker thread, as the `execArgv`
+     * option of `new Worker()`.
+     *
+     * @defaultValue undefined
+     *
+     * @remarks
+     * Unset, the worker inherits the parent thread's options, which is how
+     * workers have always been started. The worker needs only `node:dgram`,
+     * so a process started with a heavy preload (`--import` or `--require`
+     * of an instrumentation kit, for instance) pays for that preload a second
+     * time inside the worker. Pass `[]` to start the worker with no options
+     * of its own. The value is part of the shared-worker identity: managers
+     * asking for different options never share a worker.
+     */
+    workerExecArgv?: string[];
 }
 
 /**
@@ -174,7 +191,7 @@ export interface UDPClusterManagerOptions {
  */
 export type UDPWorkerOptions = Omit<
     UDPClusterManagerOptions,
-    'logger' | 'handleSignals'
+    'logger' | 'handleSignals' | 'workerExecArgv'
 >;
 
 const IMQ_UDP_CLUSTER_MANAGER_ALIVE_CHECK = !!+(
@@ -327,6 +344,9 @@ export class UDPClusterManager extends ClusterManager {
             options.limitedAddress ?? '',
             options.aliveTimeoutCorrection,
             options.useAliveCheck,
+            options.workerExecArgv === undefined
+                ? 'inherit'
+                : JSON.stringify(options.workerExecArgv),
         ].join('|');
     }
 
@@ -438,6 +458,9 @@ export class UDPClusterManager extends ClusterManager {
         };
         const worker = new Worker(join(import.meta.dirname, './UDPWorker.js'), {
             workerData,
+            ...(this.options.workerExecArgv === undefined
+                ? {}
+                : { execArgv: [...this.options.workerExecArgv] }),
         });
         const workerKey = this.workerKey;
 

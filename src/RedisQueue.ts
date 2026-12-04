@@ -106,6 +106,9 @@ const RX_CLIENT_OWNER = /(pid:\d+:host:\S+)$/;
  */
 const READ_MAX_BLOCK = 5000;
 
+/** A broker refusing a command it does not know, as Redis words it */
+const RX_UNKNOWN_COMMAND = /unknown command/i;
+
 /** Redis config parameter holding the keyspace-notification flags */
 const NOTIFY_EVENTS_PARAM = 'notify-keyspace-events';
 
@@ -260,6 +263,12 @@ export class RedisQueue
      * the broker queue its whole client list for them
      */
     private static clientLists: { [key: string]: Promise<string> } = {};
+
+    /**
+     * Brokers (by `host:port`) found not to know `BLMPOP`, asked once per
+     * process, so every queue on them reads one message at a time
+     */
+    private static noBatchReads: Set<string> = new Set();
 
     /**
      * Number of started queue instances per shared writer connection key
@@ -2875,6 +2884,64 @@ export class RedisQueue
     }
 
     /**
+     * How many messages one read may take, from
+     * {@link IMQOptions.readBatchSize}, where the broker can do it.
+     */
+    private get readBatch(): number {
+        const size = Number(this.options.readBatchSize);
+
+        if (!Number.isSafeInteger(size) || size <= 1) {
+            return 1;
+        }
+
+        return RedisQueue.noBatchReads.has(this.redisKey) ? 1 : size;
+    }
+
+    /**
+     * Takes up to `count` waiting messages in one blocking read and hands
+     * each to the listeners, oldest first.
+     *
+     * @returns false when the broker does not know `BLMPOP`, in which case
+     *          nothing was taken and the caller reads one at a time
+     */
+    private async readMany(
+        reader: IRedisClient,
+        key: string,
+        count: number,
+    ): Promise<boolean> {
+        let got: [string, string[]] | null;
+
+        try {
+            got = (await reader.blmpop(0, 1, key, 'RIGHT', 'COUNT', count)) as
+                | [string, string[]]
+                | null;
+        } catch (err) {
+            if (err instanceof Error && RX_UNKNOWN_COMMAND.test(err.message)) {
+                if (RedisQueue.noBatchReads.has(this.redisKey)) {
+                    return false;
+                }
+
+                RedisQueue.noBatchReads.add(this.redisKey);
+                this.logLine(
+                    'warn',
+                    `the broker does not know BLMPOP (Redis 7.0 or later), ` +
+                        `reading one message at a time`,
+                );
+
+                return false;
+            }
+
+            throw err;
+        }
+
+        for (const data of got?.[1] ?? []) {
+            this.process([key, data]);
+        }
+
+        return true;
+    }
+
+    /**
      * Unreliable but fast way of message handling by the queue
      */
     private async readUnsafe(): Promise<void> {
@@ -2887,6 +2954,15 @@ export class RedisQueue
                 }
 
                 try {
+                    const batch = this.readBatch;
+
+                    if (
+                        batch > 1 &&
+                        (await this.readMany(this.reader, key, batch))
+                    ) {
+                        continue;
+                    }
+
                     const msg = await this.reader.brpop(key, 0);
 
                     if (msg) {

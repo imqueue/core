@@ -9,6 +9,15 @@ queue does has an entry.
 
 This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- `readBatchSize` option: without safe delivery, a queue may take up to n
+  waiting messages in one `BLMPOP` instead of one per `BRPOP`. Defaults
+  to 1, which reads exactly as before. Falls back to `BRPOP`, with one
+  warning, on a broker older than Redis 7.0.
+
 ## [3.10.2] - 2026-11-30
 
 ### Fixed

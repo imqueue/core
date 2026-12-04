@@ -141,10 +141,35 @@ export class RedisClientMock extends EventEmitter {
         } else {
             const result = [key, q.shift()];
 
-            this.cbExecute(cb, null, [key, q.shift()]);
+            this.cbExecute(cb, null, result);
 
             return result;
         }
+    }
+
+    public async blmpop(...args: any[]): Promise<[string, string[]] | null> {
+        const [timeout, , key, , , count] = args;
+        const q = RedisClientMock.__queues__[key] || [];
+
+        if (!q.length) {
+            if (this.__rt) {
+                clearTimeout(this.__rt);
+            }
+
+            return new Promise(resolve => {
+                this.__unblock = () => {
+                    clearTimeout(this.__rt);
+                    this.__unblock = undefined;
+                    resolve(null);
+                };
+                this.__rt = setTimeout(() => {
+                    this.__unblock = undefined;
+                    resolve(this.blmpop(...args));
+                }, timeout || 100);
+            });
+        }
+
+        return [key, q.splice(0, Number(count) || 1)];
     }
 
     public async brpoplpush(

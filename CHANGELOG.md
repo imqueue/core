@@ -9,6 +9,16 @@ queue does has an entry.
 
 This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- **`UDPClusterManager` takes `workerExecArgv`**, the Node.js options its
+  worker thread starts with. Unset, the worker inherits the parent's options,
+  as before; `[]` starts it with none, so a preload the process was started
+  with (a tracing kit, for instance) is not loaded a second time inside a
+  thread that needs only `node:dgram`.
+
 ## [3.10.2] - 2026-11-30
 
 ### Fixed

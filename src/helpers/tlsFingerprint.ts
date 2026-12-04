@@ -97,9 +97,11 @@ function canonical(value: unknown): string {
  * the trust anchors, the client certificate, the verification callbacks or the
  * expected server name yields a different one.
  *
- * @param tls - the TLS configuration, as accepted by {@link IMQOptions.tls}
+ * @param tls - the TLS configuration, as accepted by {@link IMQOptions.tls},
+ *        or as read off a client's own options, where ioredis 6 also allows
+ *        the name of a TLS profile
  * @returns a hex digest identifying the configuration
  */
-export function tlsFingerprint(tls: boolean | TlsOptions): string {
+export function tlsFingerprint(tls: boolean | string | TlsOptions): string {
     return sha1(canonical(tls === true ? {} : tls));
 }

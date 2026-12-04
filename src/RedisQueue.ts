@@ -74,6 +74,27 @@ const OWNER = `pid:${process.pid}:host:${hostname()}`;
 /** Matches the owner inside a worker key, which ends with its deadline */
 const RX_LEASE_OWNER = /:(pid:\d+:host:[^:]+):\d+$/;
 
+/** Marks a lease whose owner keeps its alive key, in its id segment */
+const LEASE_MARK = 'hb-';
+
+/** Matches a lease carrying {@link LEASE_MARK} */
+const RX_MARKED_LEASE = new RegExp(`:worker:${LEASE_MARK}[^:]+:`);
+
+/** Renews the watcher lock's expiry only while it holds the caller's token */
+const RENEW_LOCK =
+    "if redis.call('get', KEYS[1]) == ARGV[1] then " +
+    "return redis.call('pexpire', KEYS[1], ARGV[2]) end return 0";
+
+/** Deletes the watcher lock only while it holds the caller's token */
+const RELEASE_LOCK =
+    "if redis.call('get', KEYS[1]) == ARGV[1] then " +
+    "return redis.call('del', KEYS[1]) end return 0";
+
+/** Takes a watcher lock that has no expiry, set by a `'clients'` owner */
+const TAKE_UNEXPIRING_LOCK =
+    "if redis.call('pttl', KEYS[1]) == -1 then " +
+    "redis.call('set', KEYS[1], ARGV[1], 'PX', ARGV[2]) return 1 end return 0";
+
 /** Matches the owner inside a `name=` entry of `CLIENT LIST` */
 const RX_CLIENT_OWNER = /(pid:\d+:host:\S+)$/;
 
@@ -314,6 +335,21 @@ export class RedisQueue
      * True if the current instance owns a watcher connection, false otherwise
      */
     private watchOwner: boolean = false;
+
+    /**
+     * The value this instance wrote into the watcher lock under
+     * `watcherPresence: 'key'`, while it owns the lock
+     */
+    private watchToken?: string;
+
+    /** Renews this process's alive key while safe reading in `'key'` mode */
+    private aliveInterval?: NodeJS.Timeout;
+
+    /**
+     * When each process-wide alive key (by writer and prefix) was last renewed,
+     * so the queues of one process renew it once between them
+     */
+    private static aliveRenewedAt: { [key: string]: number } = {};
 
     /**
      * Subscription handlers registered through subscribe(). Kept to be
@@ -898,7 +934,11 @@ export class RedisQueue
 
         const connPromises = [];
 
-        if (!this.reader && this.isWorker()) {
+        // the alive key must exist before the first marked lease does, and
+        // the reader starts reading as soon as it connects
+        const aliveFirst = this.marksLeases;
+
+        if (!this.reader && this.isWorker() && !aliveFirst) {
             this.verbose('Initializing reader...');
             connPromises.push(this.connect('reader', this.options));
         }
@@ -909,6 +949,15 @@ export class RedisQueue
         }
 
         await Promise.all(connPromises);
+
+        if (aliveFirst) {
+            await this.startAlive();
+
+            if (!this.reader) {
+                this.verbose('Initializing reader...');
+                await this.connect('reader', this.options);
+            }
+        }
 
         this.verbose('Connections initialized');
 
@@ -1014,6 +1063,16 @@ export class RedisQueue
         this.watcherCheckBusy = true;
 
         try {
+            if (this.keyPresence) {
+                await this.electByKey();
+
+                if (this.isWorker()) {
+                    await this.processDelayed(this.key);
+                }
+
+                return;
+            }
+
             let watchers: number;
 
             try {
@@ -1279,6 +1338,7 @@ export class RedisQueue
         this.removeAllListeners();
         this.cleanSafeCheckInterval();
         this.stopWatcherCheck();
+        this.stopAlive();
 
         if (this.watchOwner) {
             await this.unlock().catch(err =>
@@ -2152,8 +2212,12 @@ export class RedisQueue
      *        lease is left to its budget rather than guessed at
      */
     private async processWatch(clients?: string): Promise<void> {
-        const owners =
+        let owners =
             clients === undefined ? undefined : this.connectedOwners(clients);
+        const alive = this.keyPresence ? new Set<string>() : undefined;
+        // under 'key' presence the client list is read only for a lease whose
+        // worker keeps no alive key, and then once for the whole sweep
+        let listed = !alive || owners !== undefined;
 
         const now = Date.now();
         let cursor: string = '0';
@@ -2170,7 +2234,29 @@ export class RedisQueue
 
                 cursor = next;
 
-                await this.processKeys(keys, now, owners);
+                if (alive) {
+                    await this.readAlive(keys, alive);
+                }
+
+                if (
+                    !listed &&
+                    keys.some(
+                        key =>
+                            !RX_MARKED_LEASE.test(key) &&
+                            RX_LEASE_OWNER.test(key),
+                    )
+                ) {
+                    listed = true;
+
+                    const list = await this.readClients();
+
+                    owners =
+                        list === undefined
+                            ? undefined
+                            : this.connectedOwners(list);
+                }
+
+                await this.processKeys(keys, now, owners, alive);
 
                 if (cursor === '0') {
                     return;
@@ -2201,6 +2287,9 @@ export class RedisQueue
      * @param now - the timestamp this sweep started at
      * @param owners - processes currently connected, or `undefined` when the
      *        client list could not be read
+     * @param alive - under `watcherPresence: 'key'`, the owners of this
+     *        page's marked leases whose alive key exists; a marked lease is
+     *        judged by it and its deadline, and `owners` is not consulted
      * @returns whether this key's message should go back on the queue
      *
      * @remarks
@@ -2225,12 +2314,17 @@ export class RedisQueue
         key: string,
         now: number,
         owners?: Set<string>,
+        alive?: Set<string>,
     ): boolean {
         const owner = RX_LEASE_OWNER.exec(key);
         const expired = Number(key.split(':').pop()) < now;
 
         if (!owner) {
             return expired;
+        }
+
+        if (alive && RX_MARKED_LEASE.test(key)) {
+            return expired || !alive.has(owner[1]);
         }
 
         return expired || (owners ? !owners.has(owner[1]) : false);
@@ -2244,11 +2338,13 @@ export class RedisQueue
      *        is judged against the same instant
      * @param owners - processes currently connected, or `undefined` when the
      *        client list could not be read
+     * @param alive - owners with a live alive key, under `'key'` presence
      */
     private async processKeys(
         keys: string[],
         now: number,
         owners?: Set<string>,
+        alive?: Set<string>,
     ): Promise<void> {
         if (!keys.length) {
             return;
@@ -2264,7 +2360,7 @@ export class RedisQueue
 
         try {
             for (const key of keys) {
-                if (!this.isAbandoned(key, now, owners)) {
+                if (!this.isAbandoned(key, now, owners, alive)) {
                     continue;
                 }
 
@@ -2530,8 +2626,13 @@ export class RedisQueue
         // `undefined` means it could not be read, which is emphatically not
         // "nobody is connected": both consumers treat it as unknown and do
         // nothing rather than reclaiming or deleting
+        if (this.keyPresence && !(await this.keepWatch())) {
+            return;
+        }
+
         const clients =
-            this.options.cleanup || this.options.safeDelivery
+            this.options.cleanup ||
+            (this.options.safeDelivery && !this.keyPresence)
                 ? await this.readClients()
                 : undefined;
 
@@ -2682,6 +2783,7 @@ export class RedisQueue
                     ...keys.filter(
                         key =>
                             key !== this.lockKey &&
+                            !key.startsWith(this.aliveKeyPrefix) &&
                             knownKeys.every(
                                 connectedKey =>
                                     key.indexOf(connectedKey) === -1,
@@ -2822,7 +2924,10 @@ export class RedisQueue
 
             const expire: number =
                 Date.now() + Number(this.options.safeDeliveryTtl);
-            const workerKey = `${key}:worker:${randomUUID()}:${OWNER}:${expire}`;
+            const lease = this.marksLeases
+                ? `${LEASE_MARK}${randomUUID()}`
+                : randomUUID();
+            const workerKey = `${key}:worker:${lease}:${OWNER}:${expire}`;
             let msg: string | null;
 
             try {
@@ -2954,11 +3059,28 @@ export class RedisQueue
      * Unlocks watcher connection
      */
     private async unlock(): Promise<boolean> {
-        if (this.writer) {
-            return Boolean(Number(await this.writer.del(this.lockKey)));
+        if (!this.writer) {
+            return false;
         }
 
-        return false;
+        if (this.watchToken !== undefined) {
+            const token = this.watchToken;
+
+            this.watchToken = undefined;
+
+            return Boolean(
+                Number(
+                    await this.writer.eval(
+                        RELEASE_LOCK,
+                        1,
+                        this.lockKey,
+                        token,
+                    ),
+                ),
+            );
+        }
+
+        return Boolean(Number(await this.writer.del(this.lockKey)));
     }
 
     /**
@@ -2996,37 +3118,40 @@ export class RedisQueue
      * Acquires an owner for watcher connection to this instance of the queue
      */
     private async ownWatch(): Promise<void> {
-        const owned = await this.lock();
-
-        if (owned) {
-            this.verbose('Watcher connection lock acquired!');
-
-            for (const script of Object.keys(this.scripts)) {
-                try {
-                    // checksums are pre-computed at construction time
-                    const checksum = this.scripts[script].checksum as string;
-
-                    const scriptExists = (await this.writer.script(
-                        'EXISTS',
-                        checksum,
-                    )) as number[];
-                    const loaded = (scriptExists || []).shift();
-
-                    if (!loaded) {
-                        await this.writer.script(
-                            'LOAD',
-                            this.scripts[script].code,
-                        );
-                    }
-                } catch (err) {
-                    this.emitError('OnScriptLoad', 'script load error', err);
-                }
-            }
-
-            this.watchOwner = true;
-            await this.connect('watcher', this.options);
-            this.watch();
+        if (await this.lock()) {
+            await this.takeWatch();
         }
+    }
+
+    /**
+     * Makes this instance the watcher's owner, once it holds the lock: loads
+     * the scripts, opens the watcher connection and starts watching
+     */
+    private async takeWatch(): Promise<void> {
+        this.verbose('Watcher connection lock acquired!');
+
+        for (const script of Object.keys(this.scripts)) {
+            try {
+                // checksums are pre-computed at construction time
+                const checksum = this.scripts[script].checksum as string;
+
+                const scriptExists = (await this.writer.script(
+                    'EXISTS',
+                    checksum,
+                )) as number[];
+                const loaded = (scriptExists || []).shift();
+
+                if (!loaded) {
+                    await this.writer.script('LOAD', this.scripts[script].code);
+                }
+            } catch (err) {
+                this.emitError('OnScriptLoad', 'script load error', err);
+            }
+        }
+
+        this.watchOwner = true;
+        await this.connect('watcher', this.options);
+        this.watch();
     }
 
     /**
@@ -3053,6 +3178,12 @@ export class RedisQueue
         }
 
         try {
+            if (this.keyPresence) {
+                await this.electByKey();
+
+                return;
+            }
+
             if (await this.watcherCount()) {
                 return;
             }
@@ -3080,5 +3211,252 @@ export class RedisQueue
 
             throw err;
         }
+    }
+
+    /**
+     * Whether this queue keeps the watcher and judges leases by keys rather
+     * than by the broker's client list
+     */
+    private get keyPresence(): boolean {
+        return (
+            this.options.watcherPresence === 'key' &&
+            Number(this.options.watcherCheckDelay) > 0
+        );
+    }
+
+    /** Whether this queue's leases carry the mark its alive key backs */
+    private get marksLeases(): boolean {
+        return (
+            this.keyPresence && !!this.options.safeDelivery && this.isWorker()
+        );
+    }
+
+    /**
+     * How long the watcher lock, or an alive key, outlives its last renewal,
+     * in ms: two check periods, so one late renewal is not a death
+     */
+    private get presenceTtl(): number {
+        return Math.max(2 * Number(this.options.watcherCheckDelay), 1000);
+    }
+
+    /**
+     * How long an alive key outlives its last renewal, in ms. It is renewed
+     * every half check period, so this tolerates two late renewals in a row
+     * while a dead worker's key lapses within one and a half periods.
+     */
+    private get aliveTtl(): number {
+        return Math.max(1.5 * Number(this.options.watcherCheckDelay), 1000);
+    }
+
+    /** Where alive keys of the prefix start */
+    private get aliveKeyPrefix(): string {
+        return `${this.options.prefix}:alive:`;
+    }
+
+    /**
+     * Takes, keeps or gives up the watcher under `watcherPresence: 'key'`.
+     *
+     * @remarks
+     * A lock with an expiry has a live owner and is never taken from it; it
+     * leaves only by its owner's release or by lapsing. A lock without one was
+     * taken by a `'clients'` queue, and is taken over only when, as there, no
+     * watcher connection is listed.
+     */
+    private async electByKey(): Promise<void> {
+        if (this.watchOwner) {
+            await this.keepWatch();
+
+            return;
+        }
+
+        const ttl = Number(await this.writer.pttl(this.lockKey));
+
+        // -2: no lock; -1: a lock without expiry; anything else has an owner
+        if (ttl !== -1 && ttl !== -2) {
+            return;
+        }
+
+        const token = `${OWNER}:${randomUUID()}`;
+        let taken: boolean;
+
+        if (ttl === -2) {
+            taken =
+                (await this.writer.set(
+                    this.lockKey,
+                    token,
+                    'PX',
+                    this.presenceTtl,
+                    'NX',
+                )) === 'OK';
+        } else {
+            if (await this.watcherCount()) {
+                return;
+            }
+
+            taken = Boolean(
+                Number(
+                    await this.writer.eval(
+                        TAKE_UNEXPIRING_LOCK,
+                        1,
+                        this.lockKey,
+                        token,
+                        this.presenceTtl,
+                    ),
+                ),
+            );
+        }
+
+        if (!taken) {
+            return;
+        }
+
+        this.watchToken = token;
+
+        try {
+            await this.takeWatch();
+        } catch (err) {
+            await this.unlock().catch(() => undefined);
+
+            throw err;
+        }
+
+        // the previous owner may have died holding leases: sweep now rather
+        // than a check period later, which a lease's alive key allows, since
+        // it needs no earlier sweep to compare with
+        if (this.options.safeDeliveryTtl != null) {
+            this.runSafeCheck().catch((err: unknown) =>
+                this.emitError('OnSafeDelivery', 'first sweep failed', err),
+            );
+        }
+    }
+
+    /**
+     * Renews the watcher lock this instance owns, stepping down when the lock
+     * holds another owner's token or none
+     *
+     * @returns whether this instance still owns the watcher
+     */
+    private async keepWatch(): Promise<boolean> {
+        if (!this.watchOwner || this.watchToken === undefined) {
+            return false;
+        }
+
+        const renewed = Number(
+            await this.writer.eval(
+                RENEW_LOCK,
+                1,
+                this.lockKey,
+                this.watchToken,
+                this.presenceTtl,
+            ),
+        );
+
+        if (renewed) {
+            return true;
+        }
+
+        this.logLine(
+            'warn',
+            'the watcher lock lapsed or passed to another owner, stepping down',
+        );
+        this.watchToken = undefined;
+        this.watchOwner = false;
+        this.cleanSafeCheckInterval();
+        this.destroyWatcher();
+
+        return false;
+    }
+
+    /**
+     * Writes this process's alive key and keeps renewing it, where this
+     * queue's leases carry the mark
+     */
+    private async startAlive(): Promise<void> {
+        if (!this.marksLeases || this.aliveInterval) {
+            return;
+        }
+
+        await this.renewAlive(true);
+
+        this.aliveInterval = setInterval(
+            () => {
+                this.renewAlive().catch((err: unknown) =>
+                    this.logLine(
+                        'warn',
+                        `alive key renewal failed, code ${errorCode(err)}`,
+                    ),
+                );
+            },
+            Number(this.options.watcherCheckDelay) / 2,
+        );
+        this.aliveInterval.unref();
+    }
+
+    /** Stops renewing the alive key from this queue */
+    private stopAlive(): void {
+        if (this.aliveInterval) {
+            clearInterval(this.aliveInterval);
+            this.aliveInterval = undefined;
+        }
+    }
+
+    /**
+     * Renews this process's alive key, once for all its queues on the same
+     * writer and prefix within a quarter of a check period
+     *
+     * @param now - renew even when another queue renewed it a moment ago
+     */
+    private async renewAlive(now = false): Promise<void> {
+        if (!this.writer) {
+            return;
+        }
+
+        const at = `${this.poolKey}|${this.options.prefix}`;
+        const recent = Number(this.options.watcherCheckDelay) / 4;
+
+        if (
+            !now &&
+            Date.now() - (RedisQueue.aliveRenewedAt[at] || 0) < recent
+        ) {
+            return;
+        }
+
+        RedisQueue.aliveRenewedAt[at] = Date.now();
+        await this.writer.set(
+            `${this.aliveKeyPrefix}${OWNER}`,
+            '1',
+            'PX',
+            this.aliveTtl,
+        );
+    }
+
+    /**
+     * Adds to `alive` the owners of the marked leases among `keys` whose
+     * alive key exists
+     */
+    private async readAlive(keys: string[], alive: Set<string>): Promise<void> {
+        const owners = [
+            ...new Set(
+                keys
+                    .filter(key => RX_MARKED_LEASE.test(key))
+                    .map(key => RX_LEASE_OWNER.exec(key)?.[1])
+                    .filter((owner): owner is string => !!owner)
+                    .filter(owner => !alive.has(owner)),
+            ),
+        ];
+
+        if (!owners.length) {
+            return;
+        }
+
+        const found = await this.writer.mget(
+            ...owners.map(owner => `${this.aliveKeyPrefix}${owner}`),
+        );
+
+        owners.forEach((owner, i) => {
+            if (found[i] !== null) {
+                alive.add(owner);
+            }
+        });
     }
 }

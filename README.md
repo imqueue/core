@@ -211,6 +211,40 @@ use for the watcher at all: start it with `watcher: false` and it never asks,
 never hosts the watcher and runs no watcher check. Keep it on for at least one
 queue of the prefix wherever delayed messages or safe delivery are used.
 
+## Presence without the client list
+
+`watcherPresence: 'key'` stops reading `CLIENT LIST` for the watcher and for
+safe delivery. The default, `'clients'`, keeps today's behavior.
+
+- **The watcher.** The election lock gets an expiry of twice
+  `watcherCheckDelay`, renewed by its owner on every check. Another queue's
+  check is one `PTTL` of the lock. Only a lock with no expiry, taken by a
+  `'clients'` queue or an older version, is judged by the client list, as
+  before. A lock with an expiry is never taken from its owner; the owner steps
+  down if it finds the lock gone or someone else's.
+- **Safe delivery.** A worker keeps a key of its own process alive (renewed
+  every half check period, expiring after one and a half) and marks its leases
+  `:worker:hb-<id>:…`. The sweep returns a marked lease's message once its
+  deadline passes or its owner's key has lapsed. A lease without the mark is
+  judged as `'clients'` judges it, and only a sweep that finds one reads the
+  client list.
+
+Queues of both modes and older versions can share a prefix: one lock decides
+the owner in both, and a `'key'` owner keeps its watcher connection named as
+before. Measured on a local Redis 7 with three processes of one queue at the
+default check delay, over 30 s: `'clients'` sent 18 `CLIENT LIST`, `'key'`
+none (13 `PTTL`, 11 lock renewals, 37 alive-key writes instead). A
+`CLIENT LIST` answer grows with every connection of the broker; the commands
+that replace it do not.
+
+What it costs: a crashed worker's message comes back a little later, 9.7 s
+against 4.7 s in the same local test at the default check delay, because its
+key has to lapse rather than its socket close. A process whose event loop
+stalls for longer than one check period may have a message delivered twice;
+delivery is at-least-once in every mode. `'key'` needs `watcherCheckDelay`
+above 0, and `cleanup` still reads the client list, in the watcher's owner
+only.
+
 # Pub/sub across several brokers
 
 A clustered queue subscribes on every broker it knows, including brokers that

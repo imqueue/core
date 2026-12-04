@@ -9,6 +9,16 @@ queue does has an entry.
 
 This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- `watcherPresence` option. `'key'` keeps the watcher by a lock with an
+  expiry and judges safe-delivery leases by their owner's alive key, so no
+  `CLIENT LIST` is read in a fleet of `'key'` queues. Defaults to
+  `'clients'`, today's behavior. Both modes and older versions can share a
+  prefix.
+
 ## [3.10.2] - 2026-11-30
 
 ### Fixed

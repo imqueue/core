@@ -3404,12 +3404,19 @@ export class RedisQueue
     }
 
     /**
-     * How long an alive key outlives its last renewal, in ms. It is renewed
-     * every half check period, so this tolerates two late renewals in a row
-     * while a dead worker's key lapses within one and a half periods.
+     * How long an alive key outlives its last renewal, in ms: two check
+     * periods. Renewed every half period, a key survives an outage of one
+     * and a half periods, longer than {@link steadyWithin}, so an owner that
+     * still trusts missing keys after an outage never finds a live worker's
+     * key lapsed by it.
      */
     private get aliveTtl(): number {
-        return Math.max(1.5 * Number(this.options.watcherCheckDelay), 1000);
+        return Math.max(2 * Number(this.options.watcherCheckDelay), 1000);
+    }
+
+    /** How often a worker renews its alive key, in ms: half a check period */
+    private get aliveEvery(): number {
+        return Number(this.options.watcherCheckDelay) / 2;
     }
 
     /**
@@ -3573,17 +3580,14 @@ export class RedisQueue
 
         await this.renewAlive(true);
 
-        this.aliveInterval = setInterval(
-            () => {
-                this.renewAlive().catch((err: unknown) =>
-                    this.logLine(
-                        'warn',
-                        `alive key renewal failed, code ${errorCode(err)}`,
-                    ),
-                );
-            },
-            Number(this.options.watcherCheckDelay) / 2,
-        );
+        this.aliveInterval = setInterval(() => {
+            this.renewAlive().catch((err: unknown) =>
+                this.logLine(
+                    'warn',
+                    `alive key renewal failed, code ${errorCode(err)}`,
+                ),
+            );
+        }, this.aliveEvery);
         this.aliveInterval.unref();
     }
 

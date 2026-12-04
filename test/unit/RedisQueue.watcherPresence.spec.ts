@@ -346,8 +346,8 @@ describe('RedisQueue watcherPresence', () => {
     });
 
     /** An owner whose timers are stopped, so a test runs each sweep itself */
-    const quietOwner = async () => {
-        const owner = await start('key');
+    const quietOwner = async (extra: object = {}) => {
+        const owner = await start('key', extra);
 
         await wait(20);
         owner.stopWatcherCheck();
@@ -441,6 +441,48 @@ describe('RedisQueue watcherPresence', () => {
         assert.deepEqual(M.__queues__[live], ['live message']);
         assert.equal(M.__queues__[dead]?.length ?? 0, 0);
     });
+
+    it('keeps a live key through any outage an owner still trusts', async () => {
+        for (const watcherCheckDelay of [40, 500, 1000, 2000, 5000, 30000]) {
+            const queue: any = new RedisQueue('Invariant', {
+                logger,
+                watcherCheckDelay,
+                watcherPresence: 'key',
+            });
+
+            assert.ok(
+                queue.aliveTtl - queue.aliveEvery > queue.steadyWithin,
+                `at ${watcherCheckDelay} ms`,
+            );
+        }
+    });
+
+    for (const outage of [1.1, 1.25, 1.4]) {
+        it(`returns no live lease after an outage of ${outage} periods`, async () => {
+            const period = 2000;
+            const owner = await quietOwner({ watcherCheckDelay: period });
+            const { live, alive } = leases(owner);
+
+            M.__keys[alive] = '1';
+            await steadySweep(owner);
+            assert.deepEqual(M.__queues__[live], ['live message']);
+
+            const now = Date.now();
+
+            // the worst case: the worker renewed its key half a period before
+            // the outage began and not since; the owner's renewal is the first
+            // thing to land on reconnect
+            M.__keys[alive] = '1';
+            M.__expires.set(
+                alive,
+                now - period / 2 - outage * period + owner.aliveTtl,
+            );
+            owner.watchRenewedAt = now - outage * period;
+            await owner.runSafeCheck();
+
+            assert.deepEqual(M.__queues__[live], ['live message']);
+        });
+    }
 
     it("returns nothing when it takes over while live workers' keys just lapsed", async () => {
         const first = await quietOwner();

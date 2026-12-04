@@ -276,10 +276,10 @@ What it costs, measured in a local test at the default check delay of 5 s:
 
 | A process killed | `'clients'` | `'key'` |
 | --- | --- | --- |
-| A worker holding a message | back after 4.7 s | back after 9.7 s |
+| A worker holding a message | back after 4.7 s | back after 14.7 s (7.5–15 s, by when it dies) |
 | The watcher's owner, holding one | – | back after 13.5 s |
 
-**Under `'key'` a worker frozen for longer than 1.5 check periods can have a
+**Under `'key'` a worker frozen for longer than 2 check periods can have a
 message it is still working on delivered a second time**, because its alive
 key lapses while it is frozen. `'clients'` does not do this: a frozen worker
 keeps its connection, so it stays in the client list. `watcherCheckDelay` is

@@ -408,10 +408,10 @@ export interface IMQOptions extends Partial<IMessageQueueConnection> {
      *   is free to take. A lock taken by a `'clients'` queue has no expiry,
      *   and only then is the client list read, as `'clients'` would.
      * - A safe-delivery worker keeps a key of its own process alive, renewed
-     *   every half check period with an expiry of one and a half, and marks
+     *   every half check period with an expiry of two, and marks
      *   its leases (`:worker:hb-<id>:…`). The sweep returns a marked lease's
      *   message when its deadline passes or its owner's key has lapsed: at
-     *   the default check delay, 5–12.5 s after the owner dies. A lease without the mark (written by a `'clients'`
+     *   the default check delay, 7.5–15 s after the owner dies. A lease without the mark (written by a `'clients'`
      *   queue or an older version) is judged as `'clients'` judges it: a
      *   sweep that finds one reads the client list once, so a fleet with
      *   only `'key'` queues never does.
@@ -422,7 +422,7 @@ export interface IMQOptions extends Partial<IMessageQueueConnection> {
      * A missing alive key is trusted only from an owner's second sweep after
      * it took the lock or after a gap of more than 1.25 check periods between
      * its renewals, so an outage that let every worker's key lapse returns
-     * nothing early. A worker frozen for longer than 1.5 check periods can
+     * nothing early. A worker frozen for longer than 2 check periods can
      * still have a message it is working on delivered a second time, which
      * `'clients'` does not do; a longer `watcherCheckDelay` tolerates a
      * longer freeze. Delivery is at-least-once in every mode.

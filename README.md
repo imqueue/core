@@ -238,6 +238,58 @@ use for the watcher at all: start it with `watcher: false` and it never asks,
 never hosts the watcher and runs no watcher check. Keep it on for at least one
 queue of the prefix wherever delayed messages or safe delivery are used.
 
+## Presence without the client list
+
+`watcherPresence: 'key'` stops reading `CLIENT LIST` for the watcher and for
+safe delivery. The default, `'clients'`, keeps today's behavior.
+
+- **The watcher.** The election lock gets an expiry of twice
+  `watcherCheckDelay`, renewed by its owner on every check. Another queue's
+  check is one `PTTL` of the lock. Only a lock with no expiry, taken by a
+  `'clients'` queue or an older version, is judged by the client list, as
+  before. A lock with an expiry is never taken from its owner; the owner steps
+  down if it finds the lock gone or someone else's.
+- **Safe delivery.** A worker keeps a key of its own process alive (renewed
+  every half check period, expiring after one and a half) and marks its leases
+  `:worker:hb-<id>:…`. The sweep returns a marked lease's message once its
+  deadline passes or its owner's key has lapsed. A lease without the mark is
+  judged as `'clients'` judges it, and only a sweep that finds one reads the
+  client list.
+
+Queues of both modes and older versions can share a prefix: one lock decides
+the owner in both, and a `'key'` owner keeps its watcher connection named as
+before. Measured on a local Redis 7 with three processes of one queue at the
+default check delay, over 30 s: `'clients'` sent 18 `CLIENT LIST`, `'key'`
+none (13 `PTTL`, 11 lock renewals, 37 alive-key writes instead). A
+`CLIENT LIST` answer grows with every connection of the broker; the commands
+that replace it do not.
+
+A missing alive key is trusted only by an owner that has seen the broker
+steadily. A new owner's first sweep, and the first sweep after a gap of more
+than 1.25 check periods between its own lock renewals (a broker outage, or the
+owner itself frozen), return only leases past their deadline. From the next
+sweep on, a lease whose owner's key is still missing comes back. So an outage
+that let every worker's key lapse does not send every message in flight a
+second time: the workers renew their keys before that next sweep.
+
+What it costs, measured in a local test at the default check delay of 5 s:
+
+| A process killed | `'clients'` | `'key'` |
+| --- | --- | --- |
+| A worker holding a message | back after 4.7 s | back after 14.7 s (7.5–15 s, by when it dies) |
+| The watcher's owner, holding one | – | back after 13.5 s |
+
+**Under `'key'` a worker frozen for longer than 2 check periods can have a
+message it is still working on delivered a second time**, because its alive
+key lapses while it is frozen. `'clients'` does not do this: a frozen worker
+keeps its connection, so it stays in the client list. `watcherCheckDelay` is
+the knob: a longer check delay tolerates a longer freeze and brings a dead
+worker's message back later, in the same proportion. Delivery is
+at-least-once in every mode, so handlers should be idempotent either way.
+
+`'key'` needs `watcherCheckDelay` above 0, and `cleanup` still reads the
+client list, in the watcher's owner only.
+
 # The cluster manager's worker thread
 
 `UDPClusterManager` listens for broker announcements on a worker thread.

@@ -386,6 +386,54 @@ export interface IMQOptions extends Partial<IMessageQueueConnection> {
     watcher?: boolean;
 
     /**
+     * How queues of the prefix tell that the watcher, and a worker holding a
+     * safe-delivery lease, are still alive.
+     *
+     * @defaultValue 'clients'
+     *
+     * @remarks
+     * `'clients'` reads the broker's whole `CLIENT LIST` on every watcher
+     * check, in every process with the watcher on, and on every safe-delivery
+     * sweep. The answer grows with the number of connections, so in a large
+     * fleet these reads can be most of the broker's work.
+     *
+     * `'key'` reads no client list for either:
+     *
+     * - The watcher's election lock gets an expiry of twice
+     *   `watcherCheckDelay` (at least 1 s), which its owner renews on every
+     *   check. An owner that died is replaced within about three check
+     *   periods; its successor sweeps at once, returning only leases past
+     *   their deadline. Another queue's check is one
+     *   `PTTL` of the lock: a lock with an expiry has a live owner; no lock
+     *   is free to take. A lock taken by a `'clients'` queue has no expiry,
+     *   and only then is the client list read, as `'clients'` would.
+     * - A safe-delivery worker keeps a key of its own process alive, renewed
+     *   every half check period with an expiry of two, and marks
+     *   its leases (`:worker:hb-<id>:…`). The sweep returns a marked lease's
+     *   message when its deadline passes or its owner's key has lapsed: at
+     *   the default check delay, 7.5–15 s after the owner dies. A lease without the mark (written by a `'clients'`
+     *   queue or an older version) is judged as `'clients'` judges it: a
+     *   sweep that finds one reads the client list once, so a fleet with
+     *   only `'key'` queues never does.
+     *
+     * Queues in either mode, and older versions, share a prefix safely: one
+     * lock decides the owner in both, and a `'key'` owner keeps its watcher
+     * connection named as before, so `'clients'` queues still see it.
+     * A missing alive key is trusted only from an owner's second sweep after
+     * it took the lock or after a gap of more than 1.25 check periods between
+     * its renewals, so an outage that let every worker's key lapse returns
+     * nothing early. A worker frozen for longer than 2 check periods can
+     * still have a message it is working on delivered a second time, which
+     * `'clients'` does not do; a longer `watcherCheckDelay` tolerates a
+     * longer freeze. Delivery is at-least-once in every mode.
+     *
+     * `'key'` needs `watcherCheckDelay` above 0; with 0 the queue works as
+     * `'clients'`. The `cleanup` pass needs the client list in either mode,
+     * and in `'key'` mode only the watcher's owner reads it.
+     */
+    watcherPresence?: 'clients' | 'key';
+
+    /**
      * Enable message compression for serialization. Increases a worker CPU load
      * but decreases network traffic between workers and the queue host. Defaults
      * to `false`.

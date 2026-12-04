@@ -223,6 +223,42 @@ describe('RedisQueue watcherPresence', () => {
         assert.equal(others.filter(queue => queue.watchOwner).length, 1);
     });
 
+    it('takes an unexpiring lock only when seen orphaned twice', async () => {
+        const queue = await start('key');
+
+        queue.stopWatcherCheck();
+        await queue.unlock();
+        queue.watchOwner = false;
+        queue.destroyWatcher();
+        M.__keys[LOCK] = 'a clients owner, not yet connected';
+
+        await queue.runWatcherCheck();
+        assert.equal(queue.watchOwner, false, 'first sighting');
+
+        M.__keys[LOCK] = 'another clients owner';
+        await queue.runWatcherCheck();
+        assert.equal(queue.watchOwner, false, 'a different lock is new');
+
+        await queue.runWatcherCheck();
+        assert.ok(queue.watchOwner, 'the same orphan seen again');
+    });
+
+    it("never clears a key owner's lock from a clients copy", async () => {
+        const other = await start('clients');
+
+        other.stopWatcherCheck();
+        await other.unlock();
+        other.watchOwner = false;
+        other.destroyWatcher();
+        M.__keys[LOCK] = 'a key owner, not yet connected';
+        M.__expires.set(LOCK, Date.now() + 60000);
+
+        await other.resolveWatchLock();
+
+        assert.equal(M.__keys[LOCK], 'a key owner, not yet connected');
+        assert.equal(other.watchOwner, false);
+    });
+
     it('leaves a clients copy seeing a key owner as present', async () => {
         const owner = await start('key');
         const other = await start('clients');

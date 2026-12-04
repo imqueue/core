@@ -92,7 +92,8 @@ const RELEASE_LOCK =
 
 /** Takes a watcher lock that has no expiry, set by a `'clients'` owner */
 const TAKE_UNEXPIRING_LOCK =
-    "if redis.call('pttl', KEYS[1]) == -1 then " +
+    "if redis.call('pttl', KEYS[1]) == -1 and " +
+    "redis.call('get', KEYS[1]) == ARGV[3] then " +
     "redis.call('set', KEYS[1], ARGV[1], 'PX', ARGV[2]) return 1 end return 0";
 
 /** Matches the start of an owner token at `lastIndex` */
@@ -388,6 +389,13 @@ export class RedisQueue
      * lapsed in the same outage that passed it the lock.
      */
     private sweptSinceTaking = false;
+
+    /**
+     * An unexpiring lock this instance saw with no watcher connected. It is
+     * taken over only if seen so again a check later: its owner may have
+     * taken it a moment ago and not yet connected its watcher.
+     */
+    private orphanLock?: string;
 
     /** Renews this process's alive key while safe reading in `'key'` mode */
     private aliveInterval?: NodeJS.Timeout;
@@ -3310,6 +3318,12 @@ export class RedisQueue
      * ownership. Used to resolve a possible watcher deadlock.
      */
     private async resolveWatchLock(): Promise<void> {
+        // a lock with an expiry is a 'key' owner's, which lapses by itself if
+        // that owner dies; its watcher may simply not be connected yet
+        if (Number(await this.writer.pttl(this.lockKey)) > 0) {
+            return;
+        }
+
         const noWatcher = !(await this.watcherCount());
 
         if ((await this.isLocked()) && noWatcher) {
@@ -3432,6 +3446,8 @@ export class RedisQueue
 
         // -2: no lock; -1: a lock without expiry; anything else has an owner
         if (ttl !== -1 && ttl !== -2) {
+            this.orphanLock = undefined;
+
             return;
         }
 
@@ -3448,10 +3464,21 @@ export class RedisQueue
                     'NX',
                 )) === 'OK';
         } else {
-            if (await this.watcherCount()) {
+            const held = await this.writer.get(this.lockKey);
+
+            if (held === null || (await this.watcherCount())) {
+                this.orphanLock = undefined;
+
                 return;
             }
 
+            if (this.orphanLock !== held) {
+                this.orphanLock = held;
+
+                return;
+            }
+
+            this.orphanLock = undefined;
             taken = Boolean(
                 Number(
                     await this.writer.eval(
@@ -3460,6 +3487,7 @@ export class RedisQueue
                         this.lockKey,
                         token,
                         this.presenceTtl,
+                        held,
                     ),
                 ),
             );

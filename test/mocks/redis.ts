@@ -140,6 +140,12 @@ export class RedisClientMock extends EventEmitter {
         return at === undefined ? -1 : at - Date.now();
     }
 
+    public async get(key: string): Promise<string | null> {
+        RedisClientMock.lapse(key);
+
+        return RedisClientMock.__keys[key] ?? null;
+    }
+
     public async mget(...keys: string[]): Promise<(string | null)[]> {
         return keys.map(key => {
             RedisClientMock.lapse(key);
@@ -156,7 +162,11 @@ export class RedisClientMock extends EventEmitter {
         const held = self.__keys[key];
 
         if (/'pttl'/.test(script)) {
-            if (held !== undefined && !self.__expires.has(key)) {
+            if (
+                held !== undefined &&
+                !self.__expires.has(key) &&
+                held === argv[2]
+            ) {
                 self.__keys[key] = argv[0];
                 self.__expires.set(key, Date.now() + Number(argv[1]));
 

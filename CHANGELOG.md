@@ -28,16 +28,6 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   `'clients'`, today's behavior. Both modes and older versions can share a
   prefix.
 
-### Changed
-
-- **ioredis 6.** The dependency moves from `^5.11.1` to `^6.1.1`. Every
-  connection the queue opens sets `protocol: 2`, so it speaks RESP2 as with
-  ioredis 5, rather than ioredis 6's default `HELLO 3`; the commands sent
-  on connect, send, read, subscribe and stop are the same set as before.
-  `tlsFingerprint` also accepts a TLS profile name, which ioredis 6 allows
-  in a client's `tls` option, so code that fingerprints a client's own
-  options keeps compiling.
-
 ## [3.10.2] - 2026-11-30
 
 ### Fixed

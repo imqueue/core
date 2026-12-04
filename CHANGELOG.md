@@ -13,7 +13,12 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Added
 
-- `readBatchSize` option: without safe delivery, a queue may take up to n
+- **`UDPClusterManager` takes `workerExecArgv`**, the Node.js options its
+  worker thread starts with. Unset, the worker inherits the parent's options,
+  as before; `[]` starts it with none, so a preload the process was started
+  with (a tracing kit, for instance) is not loaded a second time inside a
+  thread that needs only `node:dgram`.
+- **Queues take `readBatchSize`.** Without safe delivery, a queue may take up to n
   waiting messages in one `BLMPOP` instead of one per `BRPOP`. Defaults
   to 1, which reads exactly as before. Falls back to `BRPOP`, with one
   warning, on a broker older than Redis 7.0.

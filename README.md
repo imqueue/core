@@ -238,6 +238,25 @@ use for the watcher at all: start it with `watcher: false` and it never asks,
 never hosts the watcher and runs no watcher check. Keep it on for at least one
 queue of the prefix wherever delayed messages or safe delivery are used.
 
+# The cluster manager's worker thread
+
+`UDPClusterManager` listens for broker announcements on a worker thread.
+A worker thread inherits the options of the process that starts it, so a
+process started with a preload (`node --import ./tracing.js …`) runs that
+preload again inside the worker, which needs nothing
+but `node:dgram`. With a tracing kit preloaded, that is the whole kit loaded a
+second time.
+
+Pass `workerExecArgv` to choose the worker's options yourself; `[]`
+starts it with none:
+
+```typescript
+new UDPClusterManager({ workerExecArgv: [] });
+```
+
+Left unset, the worker inherits the parent's options, as it always has.
+Managers asking for different options never share one worker.
+
 # Pub/sub across several brokers
 
 A clustered queue subscribes on every broker it knows, including brokers that

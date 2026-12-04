@@ -11,6 +11,23 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+### Added
+
+- **`UDPClusterManager` takes `workerExecArgv`**, the Node.js options its
+  worker thread starts with. Unset, the worker inherits the parent's options,
+  as before; `[]` starts it with none, so a preload the process was started
+  with (a tracing kit, for instance) is not loaded a second time inside a
+  thread that needs only `node:dgram`.
+- **Queues take `readBatchSize`.** Without safe delivery, a queue may take up to n
+  waiting messages in one `BLMPOP` instead of one per `BRPOP`. Defaults
+  to 1, which reads exactly as before. Falls back to `BRPOP`, with one
+  warning, on a broker older than Redis 7.0.
+- **Queues take `watcherPresence`.** `'key'` keeps the watcher by a lock with an
+  expiry and judges safe-delivery leases by their owner's alive key, so no
+  `CLIENT LIST` is read in a fleet of `'key'` queues. Defaults to
+  `'clients'`, today's behavior. Both modes and older versions can share a
+  prefix.
+
 ### Changed
 
 - **ioredis 6.** The dependency moves from `^5.11.1` to `^6.1.1`. Every

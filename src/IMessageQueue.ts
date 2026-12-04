@@ -386,6 +386,54 @@ export interface IMQOptions extends Partial<IMessageQueueConnection> {
     watcher?: boolean;
 
     /**
+     * How queues of the prefix tell that the watcher, and a worker holding a
+     * safe-delivery lease, are still alive.
+     *
+     * @defaultValue 'clients'
+     *
+     * @remarks
+     * `'clients'` reads the broker's whole `CLIENT LIST` on every watcher
+     * check, in every process with the watcher on, and on every safe-delivery
+     * sweep. The answer grows with the number of connections, so in a large
+     * fleet these reads can be most of the broker's work.
+     *
+     * `'key'` reads no client list for either:
+     *
+     * - The watcher's election lock gets an expiry of twice
+     *   `watcherCheckDelay` (at least 1 s), which its owner renews on every
+     *   check. An owner that died is replaced within about three check
+     *   periods; its successor sweeps at once, returning only leases past
+     *   their deadline. Another queue's check is one
+     *   `PTTL` of the lock: a lock with an expiry has a live owner; no lock
+     *   is free to take. A lock taken by a `'clients'` queue has no expiry,
+     *   and only then is the client list read, as `'clients'` would.
+     * - A safe-delivery worker keeps a key of its own process alive, renewed
+     *   every half check period with an expiry of two, and marks
+     *   its leases (`:worker:hb-<id>:…`). The sweep returns a marked lease's
+     *   message when its deadline passes or its owner's key has lapsed: at
+     *   the default check delay, 7.5–15 s after the owner dies. A lease without the mark (written by a `'clients'`
+     *   queue or an older version) is judged as `'clients'` judges it: a
+     *   sweep that finds one reads the client list once, so a fleet with
+     *   only `'key'` queues never does.
+     *
+     * Queues in either mode, and older versions, share a prefix safely: one
+     * lock decides the owner in both, and a `'key'` owner keeps its watcher
+     * connection named as before, so `'clients'` queues still see it.
+     * A missing alive key is trusted only from an owner's second sweep after
+     * it took the lock or after a gap of more than 1.25 check periods between
+     * its renewals, so an outage that let every worker's key lapse returns
+     * nothing early. A worker frozen for longer than 2 check periods can
+     * still have a message it is working on delivered a second time, which
+     * `'clients'` does not do; a longer `watcherCheckDelay` tolerates a
+     * longer freeze. Delivery is at-least-once in every mode.
+     *
+     * `'key'` needs `watcherCheckDelay` above 0; with 0 the queue works as
+     * `'clients'`. The `cleanup` pass needs the client list in either mode,
+     * and in `'key'` mode only the watcher's owner reads it.
+     */
+    watcherPresence?: 'clients' | 'key';
+
+    /**
      * Enable message compression for serialization. Increases a worker CPU load
      * but decreases network traffic between workers and the queue host. Defaults
      * to `false`.
@@ -483,6 +531,37 @@ export interface IMQOptions extends Partial<IMessageQueueConnection> {
      *   sizeable part of its budget already spent.
      */
     safeDeliveryTtl?: number;
+
+    /**
+     * The most messages the reader takes from the broker in one blocking
+     * read, when {@link IMQOptions.safeDelivery} is off.
+     *
+     * @defaultValue 1
+     *
+     * @remarks
+     * At 1 the reader issues `BRPOP` and takes one message per round trip,
+     * as it always has. Above 1 it issues `BLMPOP … COUNT n` (Redis 7.0 or
+     * later), which still blocks while the queue is empty and returns one
+     * message when only one waits, but hands over up to `n` waiting
+     * messages at once, oldest first, when several wait. The command count
+     * per message never rises; under load it falls.
+     *
+     * Every message of a batch is handed to the `message` listeners at once,
+     * in order. On a stop, a batch already taken is handed out whole before
+     * the reader stops, so a clean stop loses nothing. A crash, as without
+     * this option, loses every message whose handler had not finished — and
+     * a batch starts up to `n` handlers in one go, so up to `n - 1` more
+     * can be in flight. Keep `n` small (4–8) on a queue several processes
+     * read, so one does not take a burst the others could share; a queue only
+     * one process reads (a client's reply queue) can take more. Use
+     * {@link IMQOptions.safeDelivery} where a message must survive a crash.
+     *
+     * Ignored under {@link IMQOptions.safeDelivery}, which takes one message
+     * per lease. A broker older than Redis 7.0 refuses `BLMPOP` before
+     * taking anything; the reader then says so once and reads with `BRPOP`.
+     * A value that is not a whole number of at least 1 is read as 1.
+     */
+    readBatchSize?: number;
 
     /**
      * Redis servers to spread this queue across. Supplying this — or

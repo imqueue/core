@@ -86,11 +86,114 @@ export class RedisClientMock extends EventEmitter {
         return new Promise(resolve => resolve(undefined));
     }
 
-    public set(...args: any[]): Promise<number> {
-        const [key, val] = args;
-        RedisClientMock.__keys[key] = val;
-        this.cbExecute(args.pop(), null, 1);
-        return new Promise(resolve => resolve(1));
+    private static __expires: Map<string, number> = new Map();
+
+    /** Drops a key whose expiry passed, as the broker would */
+    private static lapse(key: string): void {
+        const at = RedisClientMock.__expires.get(key);
+
+        if (at !== undefined && at <= Date.now()) {
+            RedisClientMock.__expires.delete(key);
+            delete RedisClientMock.__keys[key];
+        }
+    }
+
+    public set(...args: any[]): Promise<any> {
+        const self = RedisClientMock;
+        const cb = typeof args.at(-1) === 'function' ? args.pop() : undefined;
+        const [key, val, ...rest] = args;
+        const flags = rest.map((arg: any) => String(arg).toUpperCase());
+        const px = flags.indexOf('PX');
+
+        self.lapse(key);
+
+        if (flags.includes('NX') && self.__keys[key] !== undefined) {
+            this.cbExecute(cb, null, null);
+
+            return Promise.resolve(null);
+        }
+
+        self.__keys[key] = val;
+
+        if (px >= 0) {
+            self.__expires.set(key, Date.now() + Number(rest[px + 1]));
+        } else {
+            self.__expires.delete(key);
+        }
+
+        this.cbExecute(cb, null, 'OK');
+
+        return Promise.resolve(flags.length ? 'OK' : 1);
+    }
+
+    public async pttl(key: string): Promise<number> {
+        const self = RedisClientMock;
+
+        self.lapse(key);
+
+        if (self.__keys[key] === undefined) {
+            return -2;
+        }
+
+        const at = self.__expires.get(key);
+
+        return at === undefined ? -1 : at - Date.now();
+    }
+
+    public async get(key: string): Promise<string | null> {
+        RedisClientMock.lapse(key);
+
+        return RedisClientMock.__keys[key] ?? null;
+    }
+
+    public async mget(...keys: string[]): Promise<(string | null)[]> {
+        return keys.map(key => {
+            RedisClientMock.lapse(key);
+
+            return RedisClientMock.__keys[key] ?? null;
+        });
+    }
+
+    public async eval(script: string, _n: number, key: string, ...argv: any[]) {
+        const self = RedisClientMock;
+
+        self.lapse(key);
+
+        const held = self.__keys[key];
+
+        if (/'pttl'/.test(script)) {
+            if (
+                held !== undefined &&
+                !self.__expires.has(key) &&
+                held === argv[2]
+            ) {
+                self.__keys[key] = argv[0];
+                self.__expires.set(key, Date.now() + Number(argv[1]));
+
+                return 1;
+            }
+
+            return 0;
+        }
+
+        if (held === undefined || held !== argv[0]) {
+            return 0;
+        }
+
+        if (/'pexpire'/.test(script)) {
+            self.__expires.set(key, Date.now() + Number(argv[1]));
+
+            return 1;
+        }
+
+        if (/'del'/.test(script)) {
+            delete self.__keys[key];
+            self.__expires.delete(key);
+
+            return 1;
+        }
+
+        return 0;
     }
 
     public setnx(...args: any[]): number {
@@ -141,10 +244,35 @@ export class RedisClientMock extends EventEmitter {
         } else {
             const result = [key, q.shift()];
 
-            this.cbExecute(cb, null, [key, q.shift()]);
+            this.cbExecute(cb, null, result);
 
             return result;
         }
+    }
+
+    public async blmpop(...args: any[]): Promise<[string, string[]] | null> {
+        const [timeout, , key, , , count] = args;
+        const q = RedisClientMock.__queues__[key] || [];
+
+        if (!q.length) {
+            if (this.__rt) {
+                clearTimeout(this.__rt);
+            }
+
+            return new Promise(resolve => {
+                this.__unblock = () => {
+                    clearTimeout(this.__rt);
+                    this.__unblock = undefined;
+                    resolve(null);
+                };
+                this.__rt = setTimeout(() => {
+                    this.__unblock = undefined;
+                    resolve(this.blmpop(...args));
+                }, timeout || 100);
+            });
+        }
+
+        return [key, q.splice(0, Number(count) || 1)];
     }
 
     public async brpoplpush(

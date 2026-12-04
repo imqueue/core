@@ -402,7 +402,8 @@ export interface IMQOptions extends Partial<IMessageQueueConnection> {
      * - The watcher's election lock gets an expiry of twice
      *   `watcherCheckDelay` (at least 1 s), which its owner renews on every
      *   check. An owner that died is replaced within about three check
-     *   periods, and its successor sweeps at once. Another queue's check is one
+     *   periods; its successor sweeps at once, returning only leases past
+     *   their deadline. Another queue's check is one
      *   `PTTL` of the lock: a lock with an expiry has a live owner; no lock
      *   is free to take. A lock taken by a `'clients'` queue has no expiry,
      *   and only then is the client list read, as `'clients'` would.
@@ -418,9 +419,13 @@ export interface IMQOptions extends Partial<IMessageQueueConnection> {
      * Queues in either mode, and older versions, share a prefix safely: one
      * lock decides the owner in both, and a `'key'` owner keeps its watcher
      * connection named as before, so `'clients'` queues still see it.
-     * A process whose event loop stalls for longer than one check period may
-     * have a marked lease's message delivered a second time; delivery is
-     * at-least-once in every mode.
+     * A missing alive key is trusted only from an owner's second sweep after
+     * it took the lock or after a gap of more than 1.25 check periods between
+     * its renewals, so an outage that let every worker's key lapse returns
+     * nothing early. A worker frozen for longer than 1.5 check periods can
+     * still have a message it is working on delivered a second time, which
+     * `'clients'` does not do; a longer `watcherCheckDelay` tolerates a
+     * longer freeze. Delivery is at-least-once in every mode.
      *
      * `'key'` needs `watcherCheckDelay` above 0; with 0 the queue works as
      * `'clients'`. The `cleanup` pass needs the client list in either mode,

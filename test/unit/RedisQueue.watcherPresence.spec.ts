@@ -309,19 +309,123 @@ describe('RedisQueue watcherPresence', () => {
         );
     });
 
-    it("brings a dead key worker's lease back, and not a live one's", async () => {
+    /** An owner whose timers are stopped, so a test runs each sweep itself */
+    const quietOwner = async () => {
         const owner = await start('key');
+
+        await wait(20);
+        owner.stopWatcherCheck();
+        owner.cleanSafeCheckInterval();
+
+        return owner;
+    };
+
+    /** A sweep run just after an on-time renewal, as in steady state */
+    const steadySweep = async (owner: any) => {
+        owner.watchRenewedAt = Date.now();
+        await owner.runSafeCheck();
+    };
+
+    const leases = (owner: any) => {
         const later = Date.now() + 60000;
         const dead = `imq:${owner.name}:worker:hb-d:pid:1:host:gone:${later}`;
         const live = `imq:${owner.name}:worker:hb-l:pid:2:host:here:${later}`;
 
         M.__queues__[dead] = ['dead message'];
         M.__queues__[live] = ['live message'];
-        M.__keys['imq:alive:pid:2:host:here'] = '1';
 
-        await owner.runSafeCheck();
+        return { dead, live, alive: 'imq:alive:pid:2:host:here' };
+    };
+
+    it("brings a dead key worker's lease back, and not a live one's", async () => {
+        const owner = await quietOwner();
+        const { dead, live, alive } = leases(owner);
+
+        M.__keys[alive] = '1';
+        await steadySweep(owner);
+        await steadySweep(owner);
 
         assert.equal(M.__queues__[dead]?.length ?? 0, 0);
+        assert.deepEqual(M.__queues__[live], ['live message']);
+    });
+
+    it("returns nothing for missing keys on a new owner's first sweep", async () => {
+        const owner = await quietOwner();
+        const { dead, live } = leases(owner);
+
+        owner.sweptSinceTaking = false;
+        await steadySweep(owner);
+
+        assert.deepEqual(M.__queues__[dead], ['dead message']);
+        assert.deepEqual(M.__queues__[live], ['live message']);
+
+        await steadySweep(owner);
+
+        assert.equal(M.__queues__[dead]?.length ?? 0, 0, 'second sweep');
+    });
+
+    it('still returns a spent lease on a first sweep', async () => {
+        const owner = await quietOwner();
+        const spent = `imq:${owner.name}:worker:hb-s:pid:5:host:h:${Date.now() - 1}`;
+
+        M.__queues__[spent] = ['spent message'];
+        owner.sweptSinceTaking = false;
+        await steadySweep(owner);
+
+        assert.equal(M.__queues__[spent]?.length ?? 0, 0);
+    });
+
+    it('rides out a blip that took every alive key, renewal late', async () => {
+        const owner = await quietOwner();
+        const { dead, live, alive } = leases(owner);
+
+        const gone = 'imq:alive:pid:1:host:gone';
+
+        // steady before the blip, both workers alive
+        M.__keys[alive] = '1';
+        M.__keys[gone] = '1';
+        await steadySweep(owner);
+        assert.deepEqual(M.__queues__[dead], ['dead message']);
+
+        // the blip: every worker's key is gone and the owner's renewal is late;
+        // one worker died in it
+        delete M.__keys[alive];
+        delete M.__keys[gone];
+        owner.watchRenewedAt = Date.now() - 10 * 40;
+        await owner.runSafeCheck();
+        assert.equal(owner.sweptSinceTaking, true);
+
+        assert.deepEqual(M.__queues__[live], ['live message']);
+        assert.deepEqual(M.__queues__[dead], ['dead message']);
+
+        // the live worker renews before the next sweep; the dead one cannot
+        M.__keys[alive] = '1';
+        await steadySweep(owner);
+
+        assert.deepEqual(M.__queues__[live], ['live message']);
+        assert.equal(M.__queues__[dead]?.length ?? 0, 0);
+    });
+
+    it("returns nothing when it takes over while live workers' keys just lapsed", async () => {
+        const first = await quietOwner();
+        const second = await start('key');
+        const { live, alive } = leases(first);
+
+        second.stopWatcherCheck();
+        crash(first);
+        lapse();
+        await second.runWatcherCheck();
+        assert.ok(second.watchOwner, 'the second copy takes the lock');
+        second.cleanSafeCheckInterval();
+        // its first sweep, run at once on taking the lock, has finished
+        await wait(20);
+        assert.equal(second.sweptSinceTaking, true);
+        assert.deepEqual(M.__queues__[live], ['live message']);
+
+        // the live worker renews within half a period, before the next sweep
+        M.__keys[alive] = '1';
+        await steadySweep(second);
+
         assert.deepEqual(M.__queues__[live], ['live message']);
     });
 

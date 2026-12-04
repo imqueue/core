@@ -342,6 +342,16 @@ export class RedisQueue
      */
     private watchToken?: string;
 
+    /** When this instance last renewed the watcher lock it owns */
+    private watchRenewedAt = 0;
+
+    /**
+     * Whether this owner has swept since it took the lock. Its first sweep
+     * returns no marked lease for a missing alive key: workers' keys may have
+     * lapsed in the same outage that passed it the lock.
+     */
+    private sweptSinceTaking = false;
+
     /** Renews this process's alive key while safe reading in `'key'` mode */
     private aliveInterval?: NodeJS.Timeout;
 
@@ -2211,7 +2221,7 @@ export class RedisQueue
      *        when it could not be read, in which case liveness is unknown and a
      *        lease is left to its budget rather than guessed at
      */
-    private async processWatch(clients?: string): Promise<void> {
+    private async processWatch(clients?: string, steady = true): Promise<void> {
         let owners =
             clients === undefined ? undefined : this.connectedOwners(clients);
         const alive = this.keyPresence ? new Set<string>() : undefined;
@@ -2234,7 +2244,7 @@ export class RedisQueue
 
                 cursor = next;
 
-                if (alive) {
+                if (alive && steady) {
                     await this.readAlive(keys, alive);
                 }
 
@@ -2256,7 +2266,13 @@ export class RedisQueue
                             : this.connectedOwners(list);
                 }
 
-                await this.processKeys(keys, now, owners, alive);
+                await this.processKeys(
+                    keys,
+                    now,
+                    owners,
+                    steady ? alive : undefined,
+                    !steady,
+                );
 
                 if (cursor === '0') {
                     return;
@@ -2290,6 +2306,8 @@ export class RedisQueue
      * @param alive - under `watcherPresence: 'key'`, the owners of this
      *        page's marked leases whose alive key exists; a marked lease is
      *        judged by it and its deadline, and `owners` is not consulted
+     * @param deadlineOnly - a sweep that cannot trust missing alive keys yet:
+     *        a marked lease is judged by its deadline alone
      * @returns whether this key's message should go back on the queue
      *
      * @remarks
@@ -2315,6 +2333,7 @@ export class RedisQueue
         now: number,
         owners?: Set<string>,
         alive?: Set<string>,
+        deadlineOnly = false,
     ): boolean {
         const owner = RX_LEASE_OWNER.exec(key);
         const expired = Number(key.split(':').pop()) < now;
@@ -2323,8 +2342,8 @@ export class RedisQueue
             return expired;
         }
 
-        if (alive && RX_MARKED_LEASE.test(key)) {
-            return expired || !alive.has(owner[1]);
+        if (RX_MARKED_LEASE.test(key) && (alive || deadlineOnly)) {
+            return expired || (!!alive && !alive.has(owner[1]));
         }
 
         return expired || (owners ? !owners.has(owner[1]) : false);
@@ -2339,12 +2358,14 @@ export class RedisQueue
      * @param owners - processes currently connected, or `undefined` when the
      *        client list could not be read
      * @param alive - owners with a live alive key, under `'key'` presence
+     * @param deadlineOnly - judge marked leases by their deadline alone
      */
     private async processKeys(
         keys: string[],
         now: number,
         owners?: Set<string>,
         alive?: Set<string>,
+        deadlineOnly = false,
     ): Promise<void> {
         if (!keys.length) {
             return;
@@ -2360,7 +2381,7 @@ export class RedisQueue
 
         try {
             for (const key of keys) {
-                if (!this.isAbandoned(key, now, owners, alive)) {
+                if (!this.isAbandoned(key, now, owners, alive, deadlineOnly)) {
                     continue;
                 }
 
@@ -2626,9 +2647,34 @@ export class RedisQueue
         // `undefined` means it could not be read, which is emphatically not
         // "nobody is connected": both consumers treat it as unknown and do
         // nothing rather than reclaiming or deleting
-        if (this.keyPresence && !(await this.keepWatch())) {
-            return;
+        if (this.keyPresence) {
+            let kept: boolean;
+
+            try {
+                kept = await this.keepWatch();
+            } catch (err) {
+                // the interval calls this without awaiting: a rejection here
+                // would be unhandled. The next tick tries again, and a long
+                // enough failure makes its sweep a first sweep
+                this.logLine(
+                    'warn',
+                    `watcher lock renewal failed, code ${errorCode(err)}`,
+                );
+
+                return;
+            }
+
+            if (!kept) {
+                return;
+            }
         }
+
+        // a new owner, or one whose renewals stalled, may find workers' alive
+        // keys lapsed by the same outage rather than by the workers dying, so
+        // its first sweep judges marked leases by their deadline alone
+        const steady = !this.keyPresence || this.sweptSinceTaking;
+
+        this.sweptSinceTaking = true;
 
         const clients =
             this.options.cleanup ||
@@ -2637,7 +2683,7 @@ export class RedisQueue
                 : undefined;
 
         if (this.options.safeDelivery) {
-            await this.processWatch(clients);
+            await this.processWatch(clients, steady);
         }
 
         await this.processCleanup(clients);
@@ -3248,6 +3294,15 @@ export class RedisQueue
         return Math.max(1.5 * Number(this.options.watcherCheckDelay), 1000);
     }
 
+    /**
+     * The longest gap between two of this owner's lock renewals after which
+     * its sweeps still trust a missing alive key: one check period and a
+     * quarter. A longer gap makes the next sweep a first sweep again.
+     */
+    private get steadyWithin(): number {
+        return 1.25 * Number(this.options.watcherCheckDelay);
+    }
+
     /** Where alive keys of the prefix start */
     private get aliveKeyPrefix(): string {
         return `${this.options.prefix}:alive:`;
@@ -3311,6 +3366,8 @@ export class RedisQueue
         }
 
         this.watchToken = token;
+        this.watchRenewedAt = Date.now();
+        this.sweptSinceTaking = false;
 
         try {
             await this.takeWatch();
@@ -3352,6 +3409,12 @@ export class RedisQueue
         );
 
         if (renewed) {
+            if (Date.now() - this.watchRenewedAt > this.steadyWithin) {
+                this.sweptSinceTaking = false;
+            }
+
+            this.watchRenewedAt = Date.now();
+
             return true;
         }
 

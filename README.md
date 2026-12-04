@@ -237,13 +237,31 @@ none (13 `PTTL`, 11 lock renewals, 37 alive-key writes instead). A
 `CLIENT LIST` answer grows with every connection of the broker; the commands
 that replace it do not.
 
-What it costs: a crashed worker's message comes back a little later, 9.7 s
-against 4.7 s in the same local test at the default check delay, because its
-key has to lapse rather than its socket close. A process whose event loop
-stalls for longer than one check period may have a message delivered twice;
-delivery is at-least-once in every mode. `'key'` needs `watcherCheckDelay`
-above 0, and `cleanup` still reads the client list, in the watcher's owner
-only.
+A missing alive key is trusted only by an owner that has seen the broker
+steadily. A new owner's first sweep, and the first sweep after a gap of more
+than 1.25 check periods between its own lock renewals (a broker outage, or the
+owner itself frozen), return only leases past their deadline. From the next
+sweep on, a lease whose owner's key is still missing comes back. So an outage
+that let every worker's key lapse does not send every message in flight a
+second time: the workers renew their keys before that next sweep.
+
+What it costs, measured in a local test at the default check delay of 5 s:
+
+| A process killed | `'clients'` | `'key'` |
+| --- | --- | --- |
+| A worker holding a message | back after 4.7 s | back after 9.7 s |
+| The watcher's owner, holding one | – | back after 13.5 s |
+
+**Under `'key'` a worker frozen for longer than 1.5 check periods can have a
+message it is still working on delivered a second time**, because its alive
+key lapses while it is frozen. `'clients'` does not do this: a frozen worker
+keeps its connection, so it stays in the client list. `watcherCheckDelay` is
+the knob: a longer check delay tolerates a longer freeze and brings a dead
+worker's message back later, in the same proportion. Delivery is
+at-least-once in every mode, so handlers should be idempotent either way.
+
+`'key'` needs `watcherCheckDelay` above 0, and `cleanup` still reads the
+client list, in the watcher's owner only.
 
 # Pub/sub across several brokers
 

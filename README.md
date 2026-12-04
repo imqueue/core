@@ -74,6 +74,11 @@ an operator or by other code sharing the same Redis — in place. Any superset o
 whenever its watcher reconnects, so a broker restart that drops a value set at
 runtime is repaired without restarting the service.
 
+The client library is ioredis 6. Every connection the queue opens asks for
+RESP2 (`protocol: 2`), the protocol ioredis 5 spoke, so the commands on the
+wire, the reply shapes and the rules for a subscribed connection are what they
+were. A connection you hand to the queue yourself keeps its own settings.
+
 More adapters will be added in the future as needed.
 
 # Install

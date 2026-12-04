@@ -158,4 +158,13 @@ describe('tlsFingerprint()', () => {
     it('should tolerate a null option value', () => {
         assert.equal(typeof tlsFingerprint({ ca: null } as any), 'string');
     });
+
+    it('should tell a TLS profile name apart from options and from another name', () => {
+        const fixed = tlsFingerprint('RedisCloudFixed');
+
+        assert.equal(fixed, tlsFingerprint('RedisCloudFixed'));
+        assert.notEqual(fixed, tlsFingerprint('RedisCloudFlexible'));
+        assert.notEqual(fixed, tlsFingerprint({}));
+        assert.notEqual(fixed, tlsFingerprint(true));
+    });
 });

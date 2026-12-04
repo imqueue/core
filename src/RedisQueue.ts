@@ -1877,6 +1877,9 @@ export class RedisQueue
             maxRetriesPerRequest: null,
             enableReadyCheck: channel !== 'subscription',
             lazyConnect: true,
+            // ioredis 6 opens with HELLO 3 by default; RESP2 keeps the wire,
+            // the reply shapes and the subscriber rules of ioredis 5
+            protocol: 2,
         });
 
         this.bindConnection(channel, redis);

@@ -161,6 +161,20 @@ export class RedisClientMock extends EventEmitter {
 
         const held = self.__keys[key];
 
+        if (/'pttl'/.test(script) && !/'PX'/.test(script)) {
+            if (
+                held !== undefined &&
+                !self.__expires.has(key) &&
+                held === argv[1]
+            ) {
+                self.__keys[key] = argv[0];
+
+                return 1;
+            }
+
+            return 0;
+        }
+
         if (/'pttl'/.test(script)) {
             if (
                 held !== undefined &&

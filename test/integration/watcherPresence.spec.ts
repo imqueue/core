@@ -125,10 +125,14 @@ describe('a fleet of mixed watcher presence modes', { skip }, () => {
         ['key', ['key', 'clients', 'clients', 'old']],
         ['old', ['key', 'key', 'clients']],
         ['key', ['key', 'key']],
+        ['clients', ['clients', 'clients', 'clients']],
+        ['old', ['clients', 'clients']],
+        ['clients', ['old', 'clients']],
+        ['clients', ['old']],
     ] as const) {
         const pure = [victim, ...others].every(mode => mode === 'key');
 
-        it(`survives its ${victim} owner dying with a message in hand${
+        it(`survives its ${victim} owner dying with a message in hand, beside ${others.join(', ')}${
             pure ? ', reading no client list' : ''
         }`, async () => {
             const prefix = `test-${uuid()}`;

@@ -99,6 +99,20 @@ const TAKE_CLIENTS_LOCK =
     "redis.call('get', KEYS[1]) == ARGV[2] then " +
     "redis.call('set', KEYS[1], ARGV[1]) return 1 end return 0";
 
+/**
+ * Checks in a row with no watcher before a default-mode lock is taken from a
+ * process that is still connected: it may hold the lock and never open a
+ * watcher. Taking it is safe, as an owner that is in fact working steps down
+ * on its next check.
+ */
+const SIGHTINGS_OWNER_CONNECTED = 3;
+
+/**
+ * Checks in a row with no watcher before a default-mode lock is taken when it
+ * cannot be judged: it names nobody, or this process under another token
+ */
+const SIGHTINGS_UNJUDGED = 2;
+
 /** Matches a watcher lock value that names its owner, capturing the owner */
 const RX_LOCK_OWNER = /^(pid:\d+:host:\S+):[0-9a-f-]{36}$/;
 
@@ -406,11 +420,21 @@ export class RedisQueue
     private sweptSinceTaking = false;
 
     /**
-     * An unexpiring lock this instance saw with no watcher connected. It is
-     * taken over only if seen so again a check later: its owner may have
-     * taken it a moment ago and not yet connected its watcher.
+     * An unexpiring lock this instance saw with no watcher connected, under
+     * `watcherPresence: 'key'`. It is taken over only if seen so again a
+     * check later: its owner may have taken it a moment ago and not yet
+     * connected its watcher.
      */
     private orphanLock?: string;
+
+    /**
+     * An unexpiring lock this instance saw with no watcher, under the default
+     * presence mode, and on how many checks in a row
+     */
+    private lockSighting?: { value: string; count: number };
+
+    /** The take of the watcher in flight, which a second take joins */
+    private taking?: Promise<void>;
 
     /** Renews this process's alive key while safe reading in `'key'` mode */
     private aliveInterval?: NodeJS.Timeout;
@@ -1045,6 +1069,8 @@ export class RedisQueue
 
         if (this.options.watcher !== false) {
             await this.initWatcher();
+            // sightings of a lock are counted from checks, not from a start
+            this.lockSighting = undefined;
             this.startWatcherCheck();
         }
 
@@ -1085,7 +1111,9 @@ export class RedisQueue
 
         await Promise.all(
             [...RedisQueue.instances]
-                .filter(queue => queue.watchOwner)
+                .filter(
+                    queue => queue.watchOwner || queue.watchToken !== undefined,
+                )
                 .map(queue =>
                     queue.unlock().catch(err => {
                         queue.logger.error(err);
@@ -1163,7 +1191,9 @@ export class RedisQueue
                 throw err;
             }
 
-            if (!watchers) {
+            if (watchers) {
+                this.lockSighting = undefined;
+            } else {
                 await this.initWatcher();
             }
 
@@ -1412,7 +1442,9 @@ export class RedisQueue
         this.stopWatcherCheck();
         this.stopAlive();
 
-        if (this.watchOwner) {
+        // a lock taken but not yet owned is released too: the watcher may
+        // still be starting
+        if (this.watchOwner || this.watchToken !== undefined) {
             await this.unlock().catch(err =>
                 this.verbose(`Unlock error: ${err}`),
             );
@@ -2005,6 +2037,16 @@ export class RedisQueue
         }
 
         try {
+            if (channel === 'watcher' && !this.watchOwner) {
+                // stepped down while its watcher was away: bringing it back
+                // would list a watcher that nobody owns
+                this.reconnecting[channel] = false;
+                this.reconnectAttempts[channel] = 0;
+                this.destroyWatcher();
+
+                return;
+            }
+
             switch (channel) {
                 case 'watcher':
                     this.destroyWatcher();
@@ -3313,8 +3355,21 @@ export class RedisQueue
      * Makes this instance the watcher's owner, once it holds the lock: loads
      * the scripts, opens the watcher connection and starts watching
      */
-    private async takeWatch(): Promise<void> {
+    private takeWatch(): Promise<void> {
+        if (!this.taking) {
+            this.taking = this.takeWatchNow().finally(() => {
+                this.taking = undefined;
+            });
+        }
+
+        return this.taking;
+    }
+
+    /** One take of the watcher; see {@link RedisQueue.takeWatch} */
+    private async takeWatchNow(): Promise<void> {
         this.verbose('Watcher connection lock acquired!');
+
+        const token = this.watchToken;
 
         for (const script of Object.keys(this.scripts)) {
             try {
@@ -3335,6 +3390,11 @@ export class RedisQueue
             }
         }
 
+        // destroyed, or the lock released, while the scripts loaded
+        if (this.destroyed || token !== this.watchToken) {
+            return;
+        }
+
         this.watchOwner = true;
         await this.connect('watcher', this.options);
         this.watch();
@@ -3342,14 +3402,19 @@ export class RedisQueue
 
     /**
      * Takes over the watcher lock when its owner is gone. A lock that names
-     * its owner is judged at once from the client list: left alone while that
-     * process is connected, even before its watcher connects, and taken while
-     * it still holds the judged value when it is not. A lock that names nobody
-     * (a release before owners were named) or names this process under
-     * another token cannot be judged, so it is taken only when seen with no
-     * watcher on two checks in a row.
+     * its owner is judged from the client list: taken at once when that
+     * process is not connected, and while it is, only when seen with no
+     * watcher on three checks in a row, so an owner still opening its watcher
+     * keeps it and one that never does loses it. A lock that names nobody (a
+     * release before owners were named) or names this process under another
+     * token cannot be judged, and is taken when seen so on two checks in a
+     * row. Every take is a compare-and-set on the value judged.
      */
     private async resolveWatchLock(): Promise<void> {
+        if (this.destroyed || !this.writer) {
+            return;
+        }
+
         // a lock with an expiry is a 'key' owner's, which lapses by itself if
         // that owner dies; its watcher may simply not be connected yet
         if (Number(await this.writer.pttl(this.lockKey)) > 0) {
@@ -3359,44 +3424,57 @@ export class RedisQueue
         const held: string | null = await this.writer.get(this.lockKey);
 
         if (held === null) {
-            this.orphanLock = undefined;
+            this.lockSighting = undefined;
             await this.ownWatch();
 
             return;
         }
 
         if (held === this.watchToken) {
-            if (!this.watchOwner || !this.watcher) {
+            // a take in flight is joined; an owner whose watcher dropped is
+            // brought back by its own reconnect, unless none is scheduled
+            if (
+                this.taking ||
+                !this.watchOwner ||
+                (!this.watcher && !this.reconnecting.watcher)
+            ) {
                 await this.takeWatch();
             }
 
             return;
         }
 
-        // read after the lock: whoever wrote it had connected before
-        const clients = String(await this.clientList());
+        // asked now, never joined to a list another queue of this process
+        // asked for earlier: on this connection it is answered after the
+        // lock was read, so whoever wrote the lock is in it
+        const clients = String(await this.writer.client('LIST'));
 
         if (this.watcherIn(clients)) {
-            this.orphanLock = undefined;
+            this.lockSighting = undefined;
 
             return;
         }
 
         const named = RX_LOCK_OWNER.exec(held)?.[1];
+        const judged = named !== undefined && named !== this.owner;
 
-        if (named !== undefined && named !== this.owner) {
-            if (this.ownerIn(clients, named)) {
-                this.orphanLock = undefined;
+        if (!judged || this.ownerIn(clients, named)) {
+            const count =
+                this.lockSighting?.value === held
+                    ? this.lockSighting.count + 1
+                    : 1;
 
+            this.lockSighting = { value: held, count };
+
+            if (
+                count <
+                (judged ? SIGHTINGS_OWNER_CONNECTED : SIGHTINGS_UNJUDGED)
+            ) {
                 return;
             }
-        } else if (this.orphanLock !== held) {
-            this.orphanLock = held;
-
-            return;
         }
 
-        this.orphanLock = undefined;
+        this.lockSighting = undefined;
 
         const token = `${this.owner}:${randomUUID()}`;
         const taken = Number(
@@ -3493,6 +3571,8 @@ export class RedisQueue
             }
 
             if (await this.watcherCount()) {
+                this.lockSighting = undefined;
+
                 return;
             }
 
@@ -3500,7 +3580,7 @@ export class RedisQueue
 
             await this.ownWatch();
 
-            if (this.watchOwner && this.watcher) {
+            if ((this.watchOwner && this.watcher) || this.destroyed) {
                 return;
             }
 

@@ -19,18 +19,26 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   and took it too. Neither checked again, so both kept watching until a
   restart: every maintenance pass ran twice (atomic steps, so no message
   was delivered twice). The lock's value now names its owner's process,
-  and a check judges it from the client list it reads: a lock whose owner
-  is connected is left alone, one whose owner is gone is taken at once by
-  compare-and-set on the value judged, never by delete. A lock naming
-  nobody, as an older version writes it, is taken only when seen with no
-  watcher on two checks in a row. An owner reads the lock once per check
+  and a check judges it from a client list asked for after reading the
+  lock: one whose owner is gone is taken at once; one whose owner is
+  connected is left alone while that owner opens its watcher, and taken
+  after three checks in a row with no watcher; one naming nobody, as an
+  older version writes it, after two. Every take is a compare-and-set on
+  the value judged, never a delete. An owner reads the lock once per check
   and steps down when it no longer holds its value, so an older queue that
-  takes the lock leaves one owner, not two; and a queue stopping releases
-  the lock only while it holds its own value. Commands per check, measured
+  takes the lock leaves one owner, not two. Commands per check, measured
   with two processes on a local Redis 7: a non-owner 2 before and 2 after
   (`CLIENT LIST`, `EVALSHA`); the owner 4 before, 5 after (one `GET`).
   Recovery from a dead owner is as fast as before; from a dead owner of an
   older version it takes one check more. `'key'` mode is unchanged.
+- **A lock taken but not yet owned is released on `destroy()`**, and on a
+  shutdown signal: a queue destroyed while its watcher was starting left
+  the lock behind.
+- **A second take of the watcher by one queue joins the first**, rather
+  than opening a second watcher connection: two `start()` calls at once,
+  or a check after `stop()` and `start()`, could each open one.
+- **A queue that stepped down does not reconnect its old watcher**, which
+  would have listed a watcher that nobody owned.
 
 ## [3.12.0] - 2026-12-04
 

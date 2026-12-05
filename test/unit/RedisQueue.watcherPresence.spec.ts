@@ -625,7 +625,6 @@ describe('RedisQueue watcherPresence', () => {
 
             await other.runWatcherCheck();
             await other.runWatcherCheck();
-            await other.runWatcherCheck();
 
             assert.equal(other.watchOwner, false);
             assert.equal(M.__keys[LOCK], owner.watchToken);
@@ -762,6 +761,165 @@ describe('RedisQueue watcherPresence', () => {
             await owner.unlock();
 
             assert.equal(M.__keys[LOCK], 'an older copy took it');
+        });
+
+        /** A lock-free gate on script loading, so a take stays in flight */
+        const holdScripts = (): (() => void) => {
+            let open!: () => void;
+            const opened = new Promise<void>(resolve => (open = resolve));
+            const script = M.prototype.script;
+
+            mock.method(
+                M.prototype,
+                'script',
+                async function (this: any, ...args: any[]) {
+                    await opened;
+
+                    return script.apply(this, args);
+                },
+            );
+
+            return open;
+        };
+
+        it("takes a connected owner's lock on the third check with no watcher, not the second", async () => {
+            const owner = await takingOwner();
+            const other = await idle();
+
+            await other.runWatcherCheck();
+            await other.runWatcherCheck();
+            assert.equal(other.watchOwner, false, 'second sighting');
+
+            await other.runWatcherCheck();
+            assert.ok(other.watchOwner, 'third sighting');
+            assert.equal(M.__keys[LOCK], other.watchToken);
+
+            await owner.runWatcherCheck();
+            assert.equal(owner.watchOwner, false, 'the old owner steps down');
+            assert.equal(
+                [owner, other].filter(queue => queue.watchOwner).length,
+                1,
+            );
+        });
+
+        it('counts again when the lock changes between sightings', async () => {
+            const owner = await takingOwner();
+            const other = await idle();
+
+            await other.runWatcherCheck();
+            await other.runWatcherCheck();
+
+            owner.watchToken = `${owner.owner}:${'2'.repeat(36)}`;
+            M.__keys[LOCK] = owner.watchToken;
+
+            await other.runWatcherCheck();
+            await other.runWatcherCheck();
+            assert.equal(
+                other.watchOwner,
+                false,
+                'second sighting of the new value',
+            );
+
+            await other.runWatcherCheck();
+            assert.ok(other.watchOwner, 'third sighting of the new value');
+        });
+
+        it('counts again when a watcher was seen between sightings', async () => {
+            await takingOwner();
+            const other = await idle();
+            const watcher = 'imq:Elsewhere:watcher:pid:1:host:elsewhere';
+
+            await other.runWatcherCheck();
+            await other.runWatcherCheck();
+
+            M.__clientList[watcher] = true;
+            await other.runWatcherCheck();
+            delete M.__clientList[watcher];
+
+            await other.runWatcherCheck();
+            await other.runWatcherCheck();
+            assert.equal(other.watchOwner, false, 'second sighting since');
+
+            await other.runWatcherCheck();
+            assert.ok(other.watchOwner, 'third sighting since');
+        });
+
+        it('judges the lock by a client list asked after reading it', async () => {
+            const owner = await takingOwner();
+            const other = await idle();
+            const lists = (RedisQueue as any).clientLists;
+
+            // a sibling's list in flight, asked before the owner connected
+            lists[other.poolKey] = Promise.resolve('id=0 name=nobody');
+
+            try {
+                await other.resolveWatchLock();
+            } finally {
+                delete lists[other.poolKey];
+            }
+
+            assert.equal(other.watchOwner, false);
+            assert.equal(M.__keys[LOCK], owner.watchToken);
+        });
+
+        it('releases a lock it took on destroy, before its watcher started', async () => {
+            const queue = await idle();
+            const open = holdScripts();
+            const taking = queue.initWatcher();
+
+            await new Promise(resolve => setTimeout(resolve, 10));
+            assert.equal(M.__keys[LOCK], queue.watchToken, 'the lock is taken');
+            assert.equal(queue.watchOwner, false, 'not yet owned');
+
+            await queue.destroy();
+            assert.equal(M.__keys[LOCK], undefined, 'released on destroy');
+
+            open();
+            await taking;
+            assert.equal(queue.watchOwner, false);
+            assert.equal(queue.watcher, undefined);
+        });
+
+        it('joins a second take of the watcher to the one in flight', async () => {
+            const queue = await idle();
+            const open = holdScripts();
+            const connect = mock.method(queue, 'connect');
+            const first = queue.initWatcher();
+
+            await new Promise(resolve => setTimeout(resolve, 10));
+
+            const second = queue.initWatcher();
+
+            await new Promise(resolve => setTimeout(resolve, 80));
+            open();
+            await Promise.all([first, second]);
+
+            assert.ok(queue.watchOwner);
+            assert.equal(
+                connect.mock.calls.filter(
+                    (call: any) => call.arguments[0] === 'watcher',
+                ).length,
+                1,
+            );
+        });
+
+        it('does not bring back a watcher it stepped down from', async () => {
+            const owner = await process();
+
+            owner.stopWatcherCheck();
+            owner.reconnecting.watcher = true;
+            M.__keys[LOCK] = '';
+            await owner.confirmWatch();
+            await owner.reconnectNow('watcher');
+
+            assert.equal(owner.watchOwner, false);
+            assert.equal(owner.watcher, undefined);
+            assert.equal(
+                Object.keys(M.__clientList).filter(name =>
+                    name.includes(':watcher:'),
+                ).length,
+                0,
+            );
         });
 
         it('never ends with two owners when the owner is taking and another checks', async () => {

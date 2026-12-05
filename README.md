@@ -247,19 +247,29 @@ queue of the prefix wherever delayed messages or safe delivery are used.
 
 The watcher is owned through one lock per prefix. Its value names the owning
 process, as its connection names do, so a queue that finds no watcher
-connected judges the lock from the client list it reads anyway:
+connected judges the lock from a client list it asks for after reading the
+lock:
 
-- the named process is connected: the lock is left alone, even while that
-  owner is still opening its watcher connection;
-- the named process is gone: the lock is taken at once, by compare-and-set
-  on the value just judged, so of several queues only one takes it;
-- the lock names nobody, as versions before this one write it: it is taken
-  only when seen with no watcher on two checks in a row.
+- the named process is gone: the lock is taken at once;
+- the named process is connected: the lock is left alone while that owner
+  opens its watcher connection, and taken when seen with no watcher on three
+  checks in a row, so a process that holds the lock and never watches does
+  not keep it;
+- the lock names nobody, as versions before this one write it, or names this
+  process under another value: it is taken when seen with no watcher on two
+  checks in a row.
+
+Every take is a compare-and-set on the value just judged, so of several queues
+only one takes it. A process restarted in the same container, with the same
+pid and host name, is named by the old lock too: it takes that lock after two
+checks itself, or another process after three.
 
 The owner reads the lock on each check and steps down when it no longer holds
-its value. A queue of an older version beside it may still delete a lock it
-finds without a watcher and take it; the newer owner then steps down, so the
-prefix keeps one owner. Two older queues can still both end up owning it.
+its value, so a take from an owner that was in fact alive leaves one owner. An
+owner whose watcher connection drops reconnects it itself, within about a
+second. A queue of an older version beside it may still delete a lock it finds
+without a watcher and take it; the newer owner then steps down, so the prefix
+keeps one owner. Two older queues can still both end up owning it.
 
 ## Presence without the client list
 

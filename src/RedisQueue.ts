@@ -90,6 +90,18 @@ const RELEASE_LOCK =
     "if redis.call('get', KEYS[1]) == ARGV[1] then " +
     "return redis.call('del', KEYS[1]) end return 0";
 
+/**
+ * Takes a watcher lock that has no expiry from an owner judged gone, only
+ * while it still holds the value that was judged, and leaves it unexpiring
+ */
+const TAKE_CLIENTS_LOCK =
+    "if redis.call('pttl', KEYS[1]) == -1 and " +
+    "redis.call('get', KEYS[1]) == ARGV[2] then " +
+    "redis.call('set', KEYS[1], ARGV[1]) return 1 end return 0";
+
+/** Matches a watcher lock value that names its owner, capturing the owner */
+const RX_LOCK_OWNER = /^(pid:\d+:host:\S+):[0-9a-f-]{36}$/;
+
 /** Takes a watcher lock that has no expiry, set by a `'clients'` owner */
 const TAKE_UNEXPIRING_LOCK =
     "if redis.call('pttl', KEYS[1]) == -1 and " +
@@ -375,9 +387,12 @@ export class RedisQueue
     private watchOwner: boolean = false;
 
     /**
-     * The value this instance wrote into the watcher lock under
-     * `watcherPresence: 'key'`, while it owns the lock
+     * This process, as its connection names and the watcher lock spell it:
+     * {@link OWNER}, a field only so a test can stand for several processes
      */
+    private readonly owner: string = OWNER;
+
+    /** The value this instance wrote into the watcher lock, while it owns it */
     private watchToken?: string;
 
     /** When this instance last renewed the watcher lock it owns */
@@ -1131,6 +1146,8 @@ export class RedisQueue
             let watchers: number;
 
             try {
+                await this.confirmWatch();
+
                 watchers = await this.watcherCount();
             } catch (err) {
                 // the only silent failure of this tick: initWatcher() and
@@ -2047,9 +2064,7 @@ export class RedisQueue
         prefix: string,
         name: RedisConnectionChannel,
     ): string {
-        const uniqueSuffix = `pid:${process.pid}:host:${hostname()}`;
-
-        return `${prefix}:${contextName}:${name}:${uniqueSuffix}`;
+        return `${prefix}:${contextName}:${name}:${this.owner}`;
     }
 
     /**
@@ -3209,11 +3224,21 @@ export class RedisQueue
      * Locks watcher connection
      */
     private async lock(): Promise<boolean> {
-        if (this.writer) {
-            return Boolean(Number(await this.writer.setnx(this.lockKey, '')));
+        if (!this.writer) {
+            return false;
         }
 
-        return false;
+        // the value names this process, so another copy can tell from the
+        // client list whether the owner is still there
+        const token = `${this.owner}:${randomUUID()}`;
+
+        if (!Number(await this.writer.setnx(this.lockKey, token))) {
+            return false;
+        }
+
+        this.watchToken = token;
+
+        return true;
     }
 
     /**
@@ -3316,9 +3341,13 @@ export class RedisQueue
     }
 
     /**
-     * Attempts to take over an orphaned watcher lock: if the lock is held
-     * but no watcher connection is actually alive, releases and re-acquires
-     * ownership. Used to resolve a possible watcher deadlock.
+     * Takes over the watcher lock when its owner is gone. A lock that names
+     * its owner is judged at once from the client list: left alone while that
+     * process is connected, even before its watcher connects, and taken while
+     * it still holds the judged value when it is not. A lock that names nobody
+     * (a release before owners were named) or names this process under
+     * another token cannot be judged, so it is taken only when seen with no
+     * watcher on two checks in a row.
      */
     private async resolveWatchLock(): Promise<void> {
         // a lock with an expiry is a 'key' owner's, which lapses by itself if
@@ -3327,12 +3356,124 @@ export class RedisQueue
             return;
         }
 
-        const noWatcher = !(await this.watcherCount());
+        const held: string | null = await this.writer.get(this.lockKey);
 
-        if ((await this.isLocked()) && noWatcher) {
-            await this.unlock();
+        if (held === null) {
+            this.orphanLock = undefined;
             await this.ownWatch();
+
+            return;
         }
+
+        if (held === this.watchToken) {
+            if (!this.watchOwner || !this.watcher) {
+                await this.takeWatch();
+            }
+
+            return;
+        }
+
+        // read after the lock: whoever wrote it had connected before
+        const clients = String(await this.clientList());
+
+        if (this.watcherIn(clients)) {
+            this.orphanLock = undefined;
+
+            return;
+        }
+
+        const named = RX_LOCK_OWNER.exec(held)?.[1];
+
+        if (named !== undefined && named !== this.owner) {
+            if (this.ownerIn(clients, named)) {
+                this.orphanLock = undefined;
+
+                return;
+            }
+        } else if (this.orphanLock !== held) {
+            this.orphanLock = held;
+
+            return;
+        }
+
+        this.orphanLock = undefined;
+
+        const token = `${this.owner}:${randomUUID()}`;
+        const taken = Number(
+            await this.writer.eval(
+                TAKE_CLIENTS_LOCK,
+                1,
+                this.lockKey,
+                token,
+                held,
+            ),
+        );
+
+        if (taken) {
+            this.watchToken = token;
+            await this.takeWatch();
+        }
+    }
+
+    /**
+     * Whether a client list holds a watcher connection of this prefix
+     *
+     * @param clients - raw `CLIENT LIST` output
+     */
+    private watcherIn(clients: string): boolean {
+        const rx = new RegExp(
+            `\\bname=${escapeRegExp(this.options.prefix || '')}:\\S+?:watcher:`,
+        );
+
+        return clients.split(/\r?\n/).some(client => rx.test(client));
+    }
+
+    /**
+     * Whether a client list holds any connection of the given process
+     *
+     * @param clients - raw `CLIENT LIST` output
+     * @param owner - the process, as {@link OWNER} spells it
+     */
+    private ownerIn(clients: string, owner: string): boolean {
+        for (const name of clients.match(RX_CLIENT_NAME) || []) {
+            if (clientOwner(name) === owner) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /**
+     * Steps this owner down where the watcher lock no longer holds its value:
+     * another copy, perhaps of an older release, took it over
+     *
+     * @returns whether this instance still owns the watcher
+     */
+    private async confirmWatch(): Promise<boolean> {
+        if (!this.watchOwner || this.watchToken === undefined) {
+            return this.watchOwner;
+        }
+
+        if ((await this.writer.get(this.lockKey)) === this.watchToken) {
+            return true;
+        }
+
+        this.stepDown();
+
+        return false;
+    }
+
+    /** Gives up the watcher this instance owned */
+    private stepDown(): void {
+        this.logLine(
+            'warn',
+            'the watcher lock lapsed or passed to another owner, stepping down',
+        );
+        this.watchToken = undefined;
+        this.watchOwner = false;
+        this.cleanSafeCheckInterval();
+        this.destroyWatcher();
     }
 
     /**
@@ -3560,14 +3701,7 @@ export class RedisQueue
             return true;
         }
 
-        this.logLine(
-            'warn',
-            'the watcher lock lapsed or passed to another owner, stepping down',
-        );
-        this.watchToken = undefined;
-        this.watchOwner = false;
-        this.cleanSafeCheckInterval();
-        this.destroyWatcher();
+        this.stepDown();
 
         return false;
     }

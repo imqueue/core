@@ -108,12 +108,13 @@ describe('RedisQueue watcherPresence', () => {
         return queue;
     };
 
-    it("keeps today's lock, with no expiry, by default", async () => {
+    it('keeps a lock with no expiry by default, naming its owner', async () => {
         const queue = await start(undefined);
 
         assert.ok(queue.watchOwner);
         assert.equal(await queue.writer.pttl(LOCK), -1);
-        assert.equal(queue.watchToken, undefined);
+        assert.equal(M.__keys[LOCK], queue.watchToken);
+        assert.match(queue.watchToken, /^pid:\d+:host:\S+:[0-9a-f-]{36}$/);
     });
 
     it('takes the lock with an expiry and its own token in key mode', async () => {
@@ -543,5 +544,236 @@ describe('RedisQueue watcherPresence', () => {
 
         assert.equal(queue.keyPresence, false);
         assert.equal(await queue.writer.pttl(LOCK), -1);
+    });
+
+    describe('RedisQueue default-mode watcher lock', () => {
+        const started: any[] = [];
+        let pid = 900000;
+
+        beforeEach(() => {
+            M.__clientList = {};
+            M.__keys = {};
+            M.__expires.clear();
+            M.__queues__ = {};
+        });
+
+        afterEach(async () => {
+            mock.restoreAll();
+
+            for (const queue of started.splice(0)) {
+                await queue.destroy().catch(() => undefined);
+            }
+        });
+
+        /**
+         * A default-mode copy standing for a process of its own: its connection
+         * names and its lock carry an owner no other copy in this test shares
+         */
+        const process = async (): Promise<any> => {
+            const queue: any = new RedisQueue(`Lock${port}`, {
+                logger,
+                port: port++,
+                watcherCheckDelay: 40,
+                safeDelivery: true,
+                safeDeliveryTtl: 60000,
+            });
+
+            queue.owner = `pid:${pid++}:host:lock-test`;
+            await queue.start();
+            started.push(queue);
+
+            return queue;
+        };
+
+        /** A copy that checks only when the test says, holding nothing */
+        const idle = async (): Promise<any> => {
+            const queue = await process();
+
+            queue.stopWatcherCheck();
+
+            if (queue.watchOwner) {
+                await queue.unlock();
+                queue.watchOwner = false;
+                queue.destroyWatcher();
+            }
+
+            return queue;
+        };
+
+        /** The moment an owner holds the lock and its watcher is not yet connected */
+        const takingOwner = async (): Promise<any> => {
+            const owner = await process();
+
+            owner.stopWatcherCheck();
+            owner.destroyWatcher();
+
+            for (const name of Object.keys(M.__clientList)) {
+                if (name.includes(':watcher:')) {
+                    delete M.__clientList[name];
+                }
+            }
+
+            assert.ok(owner.watchOwner);
+            assert.notEqual(M.__keys[LOCK], undefined);
+
+            return owner;
+        };
+
+        it('leaves a lock whose owner is connected, before its watcher is', async () => {
+            const owner = await takingOwner();
+            const other = await idle();
+
+            await other.runWatcherCheck();
+            await other.runWatcherCheck();
+            await other.runWatcherCheck();
+
+            assert.equal(other.watchOwner, false);
+            assert.equal(M.__keys[LOCK], owner.watchToken);
+        });
+
+        it('takes a lock whose owner is gone at once, on the first check', async () => {
+            const owner = await process();
+            const held = owner.watchToken;
+            const other = await idle();
+
+            crash(owner);
+            await other.runWatcherCheck();
+
+            assert.ok(other.watchOwner);
+            assert.notEqual(M.__keys[LOCK], held);
+            assert.equal(M.__keys[LOCK], other.watchToken);
+            assert.equal(await other.writer.pttl(LOCK), -1);
+        });
+
+        it('takes over by compare-and-set, never by deleting', async () => {
+            const owner = await process();
+            const other = await idle();
+            const del = mock.method(M.prototype, 'del');
+
+            crash(owner);
+            await other.runWatcherCheck();
+
+            assert.ok(other.watchOwner);
+            assert.equal(
+                del.mock.calls.filter((call: any) => call.arguments[0] === LOCK)
+                    .length,
+                0,
+            );
+        });
+
+        it('does not take a lock that changed after it was judged', async () => {
+            const owner = await process();
+            const other = await idle();
+            const get = M.prototype.get;
+
+            crash(owner);
+            mock.method(
+                M.prototype,
+                'get',
+                async function (this: any, key: string) {
+                    const seen = await get.call(this, key);
+
+                    // another copy takes it between this read and the takeover
+                    M.__keys[LOCK] = 'pid:1:host:elsewhere:' + '0'.repeat(36);
+
+                    return seen;
+                },
+            );
+            await other.resolveWatchLock();
+
+            assert.equal(other.watchOwner, false);
+            assert.equal(
+                M.__keys[LOCK],
+                'pid:1:host:elsewhere:' + '0'.repeat(36),
+            );
+        });
+
+        it("lets one of two copies take a gone owner's lock", async () => {
+            const owner = await process();
+            const others = [await idle(), await idle(), await idle()];
+
+            crash(owner);
+            await Promise.all(others.map(queue => queue.resolveWatchLock()));
+
+            assert.equal(others.filter(queue => queue.watchOwner).length, 1);
+        });
+
+        it('takes a lock naming nobody only when seen so on two checks in a row', async () => {
+            const other = await idle();
+
+            M.__keys[LOCK] = '';
+
+            await other.runWatcherCheck();
+            assert.equal(other.watchOwner, false, 'first sighting');
+
+            await other.runWatcherCheck();
+            assert.ok(other.watchOwner, 'second sighting');
+        });
+
+        it("judges a lock naming its own process under another token as nobody's", async () => {
+            const other = await idle();
+
+            M.__keys[LOCK] = `${other.owner}:${'1'.repeat(36)}`;
+
+            await other.runWatcherCheck();
+            assert.equal(other.watchOwner, false, 'first sighting');
+
+            await other.runWatcherCheck();
+            assert.ok(other.watchOwner, 'second sighting');
+        });
+
+        it('steps down when the lock no longer holds its value', async () => {
+            const owner = await process();
+
+            owner.stopWatcherCheck();
+            // an older copy deletes the lock and takes it with an empty value
+            M.__keys[LOCK] = '';
+
+            await owner.runWatcherCheck();
+
+            assert.equal(owner.watchOwner, false);
+            assert.equal(owner.watcher, undefined);
+            assert.equal(M.__keys[LOCK], '');
+        });
+
+        it('reads the lock once per check as owner, and not at all otherwise', async () => {
+            const owner = await process();
+            const other = await idle();
+
+            owner.stopWatcherCheck();
+
+            const get = mock.method(M.prototype, 'get');
+
+            await owner.runWatcherCheck();
+            assert.equal(get.mock.callCount(), 1, 'owner');
+
+            await other.runWatcherCheck();
+            assert.equal(
+                get.mock.callCount(),
+                1,
+                'a copy that finds a watcher',
+            );
+        });
+
+        it('releases only a lock that still holds its value', async () => {
+            const owner = await process();
+
+            M.__keys[LOCK] = 'an older copy took it';
+            await owner.unlock();
+
+            assert.equal(M.__keys[LOCK], 'an older copy took it');
+        });
+
+        it('never ends with two owners when the owner is taking and another checks', async () => {
+            const owner = await takingOwner();
+            const other = await idle();
+
+            await other.initWatcher();
+
+            assert.equal(
+                [owner, other].filter(queue => queue.watchOwner).length,
+                1,
+            );
+        });
     });
 });

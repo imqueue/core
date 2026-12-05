@@ -243,6 +243,24 @@ use for the watcher at all: start it with `watcher: false` and it never asks,
 never hosts the watcher and runs no watcher check. Keep it on for at least one
 queue of the prefix wherever delayed messages or safe delivery are used.
 
+## One watcher owner
+
+The watcher is owned through one lock per prefix. Its value names the owning
+process, as its connection names do, so a queue that finds no watcher
+connected judges the lock from the client list it reads anyway:
+
+- the named process is connected: the lock is left alone, even while that
+  owner is still opening its watcher connection;
+- the named process is gone: the lock is taken at once, by compare-and-set
+  on the value just judged, so of several queues only one takes it;
+- the lock names nobody, as versions before this one write it: it is taken
+  only when seen with no watcher on two checks in a row.
+
+The owner reads the lock on each check and steps down when it no longer holds
+its value. A queue of an older version beside it may still delete a lock it
+finds without a watcher and take it; the newer owner then steps down, so the
+prefix keeps one owner. Two older queues can still both end up owning it.
+
 ## Presence without the client list
 
 `watcherPresence: 'key'` stops reading `CLIENT LIST` for the watcher and for

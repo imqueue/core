@@ -9,6 +9,29 @@ queue does has an entry.
 
 This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- **Two watcher owners at once, for good, in the default mode.** An owner
+  took the lock, and before its watcher connection appeared in the client
+  list another queue's check found "locked, no watcher", deleted the lock
+  and took it too. Neither checked again, so both kept watching until a
+  restart: every maintenance pass ran twice (atomic steps, so no message
+  was delivered twice). The lock's value now names its owner's process,
+  and a check judges it from the client list it reads: a lock whose owner
+  is connected is left alone, one whose owner is gone is taken at once by
+  compare-and-set on the value judged, never by delete. A lock naming
+  nobody, as an older version writes it, is taken only when seen with no
+  watcher on two checks in a row. An owner reads the lock once per check
+  and steps down when it no longer holds its value, so an older queue that
+  takes the lock leaves one owner, not two; and a queue stopping releases
+  the lock only while it holds its own value. Commands per check, measured
+  with two processes on a local Redis 7: a non-owner 2 before and 2 after
+  (`CLIENT LIST`, `EVALSHA`); the owner 4 before, 5 after (one `GET`).
+  Recovery from a dead owner is as fast as before; from a dead owner of an
+  older version it takes one check more. `'key'` mode is unchanged.
+
 ## [3.12.0] - 2026-12-04
 
 ### Changed

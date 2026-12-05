@@ -210,6 +210,88 @@ describe('a fleet of mixed watcher presence modes', { skip }, () => {
         });
     }
 
+    for (const others of [['clients'], ['clients', 'old']]) {
+        it(`heals when only the clients owner's watcher connection is killed, beside ${others.join(', ')}`, async () => {
+            const prefix = `test-${uuid()}`;
+            const sender = new RedisQueue(`Sender${uuid()}`, {
+                logger: quiet,
+                prefix,
+                host: HOST,
+                port: PORT,
+                watcher: false,
+            });
+            const probe = new Redis({ host: HOST, port: PORT });
+            const owner = spawnCopy('clients', prefix);
+            const copies = [owner];
+            const watchers = async (): Promise<string[]> =>
+                String(await probe.client('LIST'))
+                    .split('\n')
+                    .filter(line =>
+                        line.includes(` name=${prefix}:PresenceFleet:watcher:`),
+                    );
+
+            try {
+                await until(() => owner.owner(), 10000);
+
+                const rest = others.map(mode => spawnCopy(mode, prefix));
+
+                copies.push(...rest);
+                await until(
+                    () => rest.every(copy => copy.lines.includes('READY')),
+                    10000,
+                );
+                await wait(1500);
+
+                const before = await watchers();
+
+                assert.equal(before.length, 1, 'one watcher before');
+                await probe.client(
+                    'KILL',
+                    'ID',
+                    /\bid=(\d+)/.exec(before[0])![1],
+                );
+
+                const from = Date.now();
+                let listed = 0;
+
+                while (!listed) {
+                    assert.ok(Date.now() - from < 20000, 'a watcher is back');
+                    await wait(50);
+                    listed = (await watchers()).length;
+                }
+
+                const back = Date.now() - from;
+
+                await sender.start();
+                await sender.send('PresenceFleet', { n: 2 }, 500);
+                await until(
+                    () => copies.some(copy => copy.lines.includes('GOT 2')),
+                    10000,
+                );
+                await wait(2000);
+
+                assert.equal(
+                    copies.filter(copy => copy.owner()).length,
+                    1,
+                    'exactly one owner',
+                );
+                assert.equal((await watchers()).length, 1, 'one watcher');
+                console.info(
+                    `clients owner's watcher killed beside ${others.join(', ')}: ` +
+                        `watcher back after ${(back / 1000).toFixed(1)} s, ` +
+                        `owner now ${owner.owner() ? 'the same' : 'another copy'}`,
+                );
+            } finally {
+                for (const copy of copies) {
+                    copy.child.kill('SIGKILL');
+                }
+
+                await sender.destroy();
+                probe.disconnect();
+            }
+        });
+    }
+
     for (const mode of ['clients', 'key']) {
         it(`brings back a ${mode} worker's message when it dies and the owner lives`, async () => {
             const prefix = `test-${uuid()}`;

@@ -162,6 +162,15 @@ not add these specs to a runner that CI invokes.
   removes them and drops the socket. `RedisQueue.stop()` drains the same way before
   it drops the reader, and clears the drain so a later `start()` reads again:
   every graceful shutdown (`@imqueue/rpc` on `SIGTERM`) goes through it.
+- **A server that cannot be reached never fails a start that another server
+  served.** `ClusteredRedisQueue.start()` rejects only when no server started;
+  one that failed stays a member, unrouted while its connection is not ready,
+  and is started again with backoff (1 s doubling to 30 s) until it starts,
+  leaves, or the cluster stops or is destroyed. A joining server's failed start
+  is retried the same way, and it is announced (`initialized`) once it starts.
+  A broker can be announced before it can be reached — scaled out onto a node
+  whose network is not up yet — and a process that rejected its start there
+  exited; do not go back to failing the whole start on one server.
 
 ## Using this package correctly (for consumer-facing code an agent writes)
 

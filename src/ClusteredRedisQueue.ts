@@ -54,15 +54,23 @@ import {
 const SEND_INIT_TIMEOUT = +(process.env.IMQ_SEND_INIT_TIMEOUT || 0) || 30000;
 
 /**
- * Delay (ms) before the first retry of a joining host's subscription catch-up,
- * doubling up to {@link SYNC_RETRY_MAX_DELAY}. Mirrors the connection layer's
- * own reconnect policy, which this retry has to outlive: the socket may take
- * several attempts to come back, and the handlers have to go on afterwards.
+ * Delay (ms) before the first retry of a host's startup or subscription
+ * catch-up, doubling up to {@link HOST_RETRY_MAX_DELAY}. Mirrors the connection
+ * layer's own reconnect policy, which this retry has to outlive: the socket may
+ * take several attempts to come back, and the host has to go on afterwards.
  */
-const SYNC_RETRY_BASE_DELAY = 1000;
+const HOST_RETRY_BASE_DELAY = 1000;
 
-/** Longest delay (ms) between subscription catch-up retries. */
-const SYNC_RETRY_MAX_DELAY = 30000;
+/** Longest delay (ms) between a host's startup or catch-up retries. */
+const HOST_RETRY_MAX_DELAY = 30000;
+
+/**
+ * The delay before a host's next retry.
+ *
+ * @param attempts - consecutive failed attempts so far, at least 1
+ */
+const hostRetryDelay = (attempts: number): number =>
+    Math.min(HOST_RETRY_MAX_DELAY, HOST_RETRY_BASE_DELAY * 2 ** (attempts - 1));
 
 /**
  * Time (ms) a server whose announcements lapsed is given to answer a PING
@@ -140,7 +148,7 @@ interface ClusterState {
 }
 
 /**
- * Serialises subscription changes for one host.
+ * Serialises subscription changes for one host, and tracks its retries.
  */
 interface HostProgress {
     /** Repaired tail; callers receive the original operation's rejection. */
@@ -151,6 +159,23 @@ interface HostProgress {
     retryTimer?: ReturnType<typeof setTimeout>;
     /** Consecutive failed catch-up attempts, for the backoff. */
     retryAttempts: number;
+    /** Startup retries in progress, while the host has failed to start. */
+    startRetry?: StartRetry;
+}
+
+/**
+ * The retries of a host that failed to start. One runs per host at a time,
+ * and whoever waits for the host to start shares it.
+ */
+interface StartRetry {
+    /** Settles once the host started, or once retrying it ended. */
+    done: Promise<void>;
+    /** Settles {@link StartRetry.done}. */
+    end: () => void;
+    /** The next attempt, while one is scheduled. */
+    timer?: ReturnType<typeof setTimeout>;
+    /** Consecutive failed attempts, the first start included. */
+    attempts: number;
 }
 
 /**
@@ -435,22 +460,47 @@ export class ClusteredRedisQueue
      * Starts every server's queue concurrently.
      *
      * @returns this queue instance
+     * @throws the first server's error, when no server could be started
      *
      * @remarks
-     * A failure on any one server rejects this call while the others continue
-     * starting, and the cluster stays in the started state — so servers that join
-     * afterwards are still started automatically.
+     * A server that fails to start does not fail this call while another
+     * started: it stays a member, is routed nothing while its connection is
+     * not ready, and is started again with backoff until it starts, leaves the
+     * cluster, or the cluster is stopped or destroyed. A broker can be
+     * announced before it can be reached — scaled out onto a node whose
+     * network is not up yet — and a process starting at that moment must come
+     * up on the brokers it can reach rather than fail on the one it cannot.
+     *
+     * Only when no server started does this reject, with those servers still
+     * retried. The cluster stays in the started state either way, so servers
+     * that join afterwards are still started automatically.
      *
      * Always emits one informational log line, regardless of
      * {@link IMQOptions.verbose}.
      */
     public async start(): Promise<ClusteredRedisQueue> {
         this.state.started = true;
+        this.logger.info('Starting clustered redis message queue...');
 
-        return await this.batch(
-            'start',
-            'Starting clustered redis message queue...',
+        const imqs = [...this.imqs];
+        const results = await Promise.allSettled(
+            imqs.map(imq => this.startHost(imq)),
         );
+        const failed = results.flatMap((result, index) =>
+            result.status === 'rejected'
+                ? [{ imq: imqs[index], reason: result.reason as unknown }]
+                : [],
+        );
+
+        for (const { imq } of failed) {
+            void this.retryStart(imq);
+        }
+
+        if (failed.length && failed.length === results.length) {
+            throw failed[0].reason;
+        }
+
+        return this;
     }
 
     /**
@@ -662,7 +712,7 @@ export class ClusteredRedisQueue
             this.state.started = false;
 
             for (const imq of this.imqs) {
-                this.cancelSync(imq);
+                this.cancelRetries(imq);
                 this.releaseKept(imq);
                 this.cleanup.add(() => imq.destroy());
             }
@@ -804,20 +854,12 @@ export class ClusteredRedisQueue
      * @param message -
      */
     private async batch(
-        action: 'start' | 'stop' | 'clear',
+        action: 'stop' | 'clear',
         message: string,
     ): Promise<this> {
         this.logger.info(message);
 
-        const promises: Promise<unknown>[] = [];
-
-        for (const imq of this.imqs) {
-            promises.push(
-                action === 'start' ? this.startHost(imq) : imq[action](),
-            );
-        }
-
-        await Promise.all(promises);
+        await Promise.all(this.imqs.map(imq => imq[action]()));
 
         return this;
     }
@@ -1638,7 +1680,7 @@ export class ClusteredRedisQueue
         if (imqToRemove) {
             // a retry or a lapse check scheduled for this host must not
             // outlive it
-            this.cancelSync(imqToRemove);
+            this.cancelRetries(imqToRemove);
             this.releaseKept(imqToRemove);
 
             // dropped from routing first: a catch-up run in progress tests
@@ -1739,8 +1781,12 @@ export class ClusteredRedisQueue
 
         if (initializeQueue) {
             // Lifecycle and subscription use separate connections: a stalled
-            // start must not hold up the host's subscription chain.
-            const started = this.startHost(imq);
+            // start must not hold up the host's subscription chain. A failed
+            // start is retried, and this settles only once a retry started it
+            // or retrying ended, so it never rejects
+            const started = this.startHost(imq).catch(() =>
+                this.retryStart(imq),
+            );
             const synced = this.syncHost(imq);
 
             // Sends park on this event, so a host that only becomes usable
@@ -1762,10 +1808,6 @@ export class ClusteredRedisQueue
                 });
             };
 
-            // only the subscription leg is retried. A failed start is already
-            // retryable through an explicit start(), and retrying it here would
-            // poll a connection object the reconnect path owns; a failed
-            // catch-up has no other route back
             synced.catch(() => this.scheduleSync(imq, started, announce));
 
             Promise.all([started, synced]).then(
@@ -1848,7 +1890,7 @@ export class ClusteredRedisQueue
     }
 
     /**
-     * Starts a joining host if it still belongs to a started cluster.
+     * Starts a host if it still belongs to a started cluster, once.
      * Subscription catch-up proceeds independently of this lifecycle operation.
      */
     private startHost(imq: RedisQueue): Promise<void> {
@@ -1899,6 +1941,86 @@ export class ClusteredRedisQueue
     }
 
     /**
+     * Starts a host that failed to start again, with backoff, until it starts,
+     * leaves the cluster, or the cluster is stopped or destroyed.
+     *
+     * @param imq - the queue whose start failed
+     * @returns settles once the host started or retrying it ended, and never
+     *          rejects
+     *
+     * @remarks
+     * Each attempt is {@link RedisQueue.start}, which opens a connection only
+     * where the queue holds none. While the connection layer is reconnecting a
+     * socket, an attempt runs on that socket rather than opening another
+     * beside it, and fails or waits as that socket does.
+     */
+    private retryStart(imq: RedisQueue): Promise<void> {
+        const progress = this.progressOf(imq);
+
+        if (progress.startRetry) {
+            return progress.startRetry.done;
+        }
+
+        const { promise: done, resolve } = Promise.withResolvers<void>();
+        const retry: StartRetry = {
+            done,
+            attempts: 1,
+            end: () => {
+                clearTimeout(retry.timer);
+                retry.timer = undefined;
+
+                if (progress.startRetry === retry) {
+                    progress.startRetry = undefined;
+                }
+
+                resolve();
+            },
+        };
+        const eligible = (): boolean =>
+            !this.closed && this.state.started && this.imqs.includes(imq);
+        const schedule = (): void => {
+            if (!eligible()) {
+                retry.end();
+
+                return;
+            }
+
+            retry.timer = setTimeout(() => {
+                retry.timer = undefined;
+
+                if (!eligible()) {
+                    retry.end();
+
+                    return;
+                }
+
+                this.startHost(imq).then(
+                    () => {
+                        this.logLine(
+                            'info',
+                            `server ${imq.redisKey} started after ` +
+                                `${retry.attempts} failed attempt(s)`,
+                        );
+                        retry.end();
+                    },
+                    () => {
+                        retry.attempts++;
+                        schedule();
+                    },
+                );
+            }, hostRetryDelay(retry.attempts));
+
+            // a host that never comes back must not hold the process open
+            retry.timer.unref?.();
+        };
+
+        progress.startRetry = retry;
+        schedule();
+
+        return done;
+    }
+
+    /**
      * Retries a host's subscription catch-up until it succeeds, the host leaves
      * the cluster, or the cluster is destroyed.
      *
@@ -1945,10 +2067,7 @@ export class ClusteredRedisQueue
         }
 
         const attempts = progress.retryAttempts + 1;
-        const delay = Math.min(
-            SYNC_RETRY_MAX_DELAY,
-            SYNC_RETRY_BASE_DELAY * 2 ** (attempts - 1),
-        );
+        const delay = hostRetryDelay(attempts);
 
         progress.retryAttempts = attempts;
 
@@ -1976,17 +2095,20 @@ export class ClusteredRedisQueue
     }
 
     /**
-     * Cancels a pending catch-up retry for a host being torn down.
+     * Cancels a host's pending catch-up and startup retries, for a host being
+     * torn down.
      *
      * @param imq - the queue leaving the cluster
      */
-    private cancelSync(imq: RedisQueue): void {
+    private cancelRetries(imq: RedisQueue): void {
         const progress = this.progress.get(imq);
 
         if (progress?.retryTimer) {
             clearTimeout(progress.retryTimer);
             progress.retryTimer = undefined;
         }
+
+        progress?.startRetry?.end();
     }
 
     /**

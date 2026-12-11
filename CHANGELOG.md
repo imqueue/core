@@ -9,6 +9,24 @@ queue does has an entry.
 
 This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- **A process no longer fails to start because one broker cannot be
+  reached.** `ClusteredRedisQueue.start()` rejected when any one server
+  failed to start, so a service starting while a broker was announced but
+  not yet reachable — scaled out onto a node whose network was not up —
+  exited with `Connection is closed`, and restarted into the same broker
+  until it became reachable. It now rejects only when no server started.
+- **A server that failed to start is started again.** Its connections came
+  back through the reconnect path, but its start never finished — no
+  watcher, never initialized — for the life of the process, whether it
+  failed in `start()` or when joining. It is now retried
+  with backoff, 1 s doubling to 30 s, until it starts, leaves the cluster,
+  or the cluster is stopped or destroyed. A joining server is announced
+  (`initialized`) once a retry starts it.
+
 ## [3.12.1] - 2026-12-05
 
 ### Fixed

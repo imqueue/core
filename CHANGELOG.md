@@ -11,6 +11,8 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+## [3.13.0] - 2026-12-12
+
 ### Fixed
 
 - **A message sent just before `destroy()` is no longer lost when the process
@@ -24,6 +26,11 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   `IMQ_WRITE_FLUSH_TIMEOUT` (5 s by default), and says so in a warning when
   the wait runs out. `flush()`, on `RedisQueue` and `ClusteredRedisQueue`,
   waits the same way without destroying anything.
+
+## [3.12.2] - 2026-12-11
+
+### Fixed
+
 - **A process no longer fails to start because one broker cannot be
   reached.** `ClusteredRedisQueue.start()` rejected when any one server
   failed to start, so a service starting while a broker was announced but

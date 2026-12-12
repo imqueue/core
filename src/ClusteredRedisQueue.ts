@@ -685,6 +685,25 @@ export class ClusteredRedisQueue
     }
 
     /**
+     * Waits until every server's broker has answered the writes sent to it.
+     *
+     * @param timeoutMs - longest wait for each server, as
+     *        {@link RedisQueue.flush} takes it
+     * @returns true once every write was answered, false when a wait ran out
+     *
+     * @remarks
+     * {@link ClusteredRedisQueue.destroy} flushes each server as it destroys
+     * it. Never rejects.
+     */
+    public async flush(timeoutMs?: number): Promise<boolean> {
+        const flushed = await Promise.all(
+            this.imqs.map(imq => imq.flush(timeoutMs)),
+        );
+
+        return flushed.every(Boolean);
+    }
+
+    /**
      * Destroys every server's queue — closing their connections and removing
      * their event listeners — and unregisters this cluster from all configured
      * cluster managers.

@@ -257,6 +257,19 @@ export const IMQ_CONNECTION_QUIT_TIMEOUT = envInt(
     1000,
 );
 
+/**
+ * Longest wait (ms) for the broker to answer the writes a queue has sent,
+ * before {@link RedisQueue.destroy} closes the writer.
+ *
+ * @remarks
+ * Defaults to 5000; override with the `IMQ_WRITE_FLUSH_TIMEOUT` environment
+ * variable, which is read once when the module is loaded. A write is sent
+ * before it is answered, so without this wait a process that destroys its
+ * queue and exits at once — a graceful drain does — loses a message still in
+ * its socket: a large one, or any on a slow link.
+ */
+export const IMQ_WRITE_FLUSH_TIMEOUT = envInt('IMQ_WRITE_FLUSH_TIMEOUT', 5000);
+
 type RedisConnectionChannel = 'reader' | 'writer' | 'watcher' | 'subscription';
 
 const IMQ_REDIS_MAX_LISTENERS_LIMIT = envInt(
@@ -329,6 +342,9 @@ export class RedisQueue
      * Number of started queue instances per shared writer connection key
      */
     private static writerRefs: { [key: string]: number } = {};
+
+    /** Writes sent on each shared writer that the broker has not answered. */
+    private static pendingWrites: { [key: string]: Set<Promise<void>> } = {};
 
     /**
      * All started queue instances within the current process
@@ -1271,7 +1287,10 @@ export class RedisQueue
         const key = `${this.options.prefix}:${toQueue}`;
         const packet = this.pack(data);
         const countedOps = new Set<string>();
+        const written = this.trackWrite();
         const onWriteError = (error: unknown, op: string): void => {
+            written();
+
             if (error) {
                 this.verbose(`Writer ${op} error: ${error}`);
 
@@ -1329,6 +1348,7 @@ export class RedisQueue
                                 // a delayed send is complete only after both
                                 // ZADD and SET succeeded, so the episode is
                                 // closed here and not on the ZADD alone
+                                written();
                                 this.recordWriteSuccess();
                             },
                         )
@@ -1343,6 +1363,7 @@ export class RedisQueue
                     if (err) {
                         onWriteError(err, 'LPUSH');
                     } else {
+                        written();
                         this.recordWriteSuccess();
                     }
                 },
@@ -1433,6 +1454,67 @@ export class RedisQueue
      * Never rejects; unlock and clear failures are logged.
      */
     @profile()
+    /**
+     * Notes a write sent on this queue's writer until the broker answers it.
+     *
+     * @returns a function that marks the write answered; calling it again
+     *          does nothing
+     */
+    private trackWrite(): () => void {
+        const pending = (RedisQueue.pendingWrites[this.poolKey] ??= new Set());
+        let answered!: () => void;
+        const settled = new Promise<void>(resolve => {
+            answered = resolve;
+        });
+
+        pending.add(settled);
+        void settled.then(() => pending.delete(settled));
+
+        return answered;
+    }
+
+    /**
+     * Waits until the broker has answered every write sent on this queue's
+     * writer — this queue's and any other's sharing it in this process.
+     *
+     * @param timeoutMs - longest wait, {@link IMQ_WRITE_FLUSH_TIMEOUT} by default
+     * @returns true once every write was answered, false when the wait ran out
+     *
+     * @remarks
+     * {@link RedisQueue.send} resolves once a message is handed to the writer,
+     * not once the broker has it. Call this before a process exits, or a message
+     * still in the socket is lost. {@link RedisQueue.destroy} calls it. Never
+     * rejects: a write that failed counts as answered.
+     */
+    public async flush(
+        timeoutMs: number = IMQ_WRITE_FLUSH_TIMEOUT,
+    ): Promise<boolean> {
+        const pending = RedisQueue.pendingWrites[this.poolKey];
+
+        if (!pending?.size) {
+            return true;
+        }
+
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        const expired = new Promise<false>(resolve => {
+            timer = setTimeout(() => resolve(false), timeoutMs);
+        });
+        const flushed = await Promise.race([
+            Promise.all(pending).then(() => true as const),
+            expired,
+        ]);
+
+        clearTimeout(timer);
+
+        if (!flushed) {
+            this.logger.warn(
+                `${this.name}: ${pending.size} write(s) to ${this.redisKey} not answered within ${timeoutMs} ms, closing the writer anyway`,
+            );
+        }
+
+        return flushed;
+    }
+
     public async destroy(clearData: boolean = false): Promise<void> {
         this.verbose('Destroying queue...');
         this.destroyed = true;
@@ -1458,6 +1540,7 @@ export class RedisQueue
             await this.clear();
         }
 
+        await this.flush();
         this.destroyWriter();
         await this.unsubscribe();
         this.verbose('Queue destroyed!');

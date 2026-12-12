@@ -13,6 +13,17 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Fixed
 
+- **A message sent just before `destroy()` is no longer lost when the process
+  exits.** `send()` resolves once a message is handed to the writer, not once
+  the broker has it, and `destroy()` closed the writer without waiting. A
+  process that destroys its queue and exits at once — `@imqueue/rpc`'s
+  graceful drain does, right after answering the requests it held — lost an
+  answer still in its socket: a large one, or any on a slow link. Its caller
+  waited out its whole timeout. `destroy()` now waits until the broker has
+  answered every write sent on the writer, for at most
+  `IMQ_WRITE_FLUSH_TIMEOUT` (5 s by default), and says so in a warning when
+  the wait runs out. `flush()`, on `RedisQueue` and `ClusteredRedisQueue`,
+  waits the same way without destroying anything.
 - **A process no longer fails to start because one broker cannot be
   reached.** `ClusteredRedisQueue.start()` rejected when any one server
   failed to start, so a service starting while a broker was announced but
